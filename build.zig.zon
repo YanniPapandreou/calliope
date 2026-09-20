@@ -1,0 +1,14 @@
+.{
+    .name = .vix,
+    .version = "0.1.0",
+    .fingerprint = 0x45dce410ef6f4d41, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .vaxis = .{ .path = "../libvaxis" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
