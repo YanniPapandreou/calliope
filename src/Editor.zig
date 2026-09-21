@@ -11,11 +11,13 @@ const Editor = @This();
 pub const Mode = enum {
     normal,
     insert,
+    goto, // minor mode entered by pressing `g` in normal mode
 
     pub fn label(self: Mode) []const u8 {
         return switch (self) {
             .normal => "NOR",
             .insert => "INS",
+            .goto => "NOR",
         };
     }
 };
@@ -75,6 +77,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
     switch (self.mode) {
         .normal => try self.normalKey(key),
         .insert => try self.insertKey(key),
+        .goto => try self.gotoKey(key),
     }
 }
 
@@ -97,6 +100,8 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         self.should_quit = true;
     } else if (key.matches('c', .{ .ctrl = true })) {
         self.should_quit = true;
+    } else if (key.matches('g', .{})) {
+        self.mode = .goto;
     }
 }
 
@@ -106,6 +111,30 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.text) |text| {
         try self.setStatus("you typed: {s}", .{text});
     }
+}
+
+fn gotoKey(self: *Editor, key: vaxis.Key) !void {
+    self.mode = .normal;
+    if (key.matches('g', .{})) {
+        self.moveTo(.{ .row = 0, .col = 0 });
+    } else if (key.matches('e', .{})) {
+        const row = self.buffer.lineCount() - 1;
+        self.moveTo(.{ .row = row, .col = self.buffer.lineLen(row) });
+    } else if (key.matches('h', .{})) {
+        self.moveTo(.{ .row = self.cursor.row, .col = 0 });
+    } else if (key.matches('l', .{})) {
+        self.moveTo(.{ .row = self.cursor.row, .col = self.buffer.lineLen(self.cursor.row) });
+    } else if (key.matches('s', .{})) {
+        self.moveTo(.{ .row = self.cursor.row, .col = self.firstNonBlank(self.cursor.row) });
+    }
+}
+
+fn firstNonBlank(self: *Editor, row: usize) usize {
+    const l = self.buffer.line(row);
+    for (l, 0..) |ch, i| {
+        if (ch != ' ') return i;
+    }
+    return 0;
 }
 
 // ------------------------------------------------------------------------------------
