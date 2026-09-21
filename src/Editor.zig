@@ -3,6 +3,9 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
+const Buffer = @import("Buffer.zig");
+const Pos = Buffer.Pos;
+
 const Editor = @This();
 
 pub const Mode = enum {
@@ -19,18 +22,44 @@ pub const Mode = enum {
 
 alloc: std.mem.Allocator,
 io: std.Io,
+buffer: Buffer,
+/// First buffer row visible on screen (vertical scroll offset).
+top: usize = 0,
+/// First buffer column visible in the text area (horizontal scroll offset).
+left: usize = 0,
 mode: Mode = .normal,
+cursor: Pos = .{},
+/// The column we *want* to be in when moving vertically through short lines.
+goal_col: usize = 0,
 should_quit: bool = false,
 /// One-line message shown at the bottom of the screen.
 status: std.ArrayList(u8) = .empty,
 
-pub fn init(alloc: std.mem.Allocator, io: std.Io) Editor {
-    return .{ .alloc = alloc, .io = io };
+pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
+    return .{
+        .alloc = alloc,
+        .io = io,
+        .buffer = try .init(alloc),
+    };
 }
 
 pub fn deinit(self: *Editor) void {
+    self.buffer.deinit();
     self.status.deinit(self.alloc);
     self.* = undefined;
+}
+
+pub fn open(self: *Editor, path: []const u8) !void {
+    self.buffer.loadFile(self.io, path) catch |err| switch (err) {
+        error.FileNotFound => {
+            // Editing a new file: keep the empty buffer, remember the path.
+            try self.buffer.setPath(path);
+            try self.setStatus("\"{s}\" [new file]", .{path});
+            return;
+        },
+        else => return err,
+    };
+    try self.setStatus("\"{s}\" {d} lines", .{ path, self.buffer.lineCount() });
 }
 
 pub fn setStatus(self: *Editor, comptime fmt: []const u8, args: anytype) !void {
@@ -50,7 +79,19 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
 }
 
 fn normalKey(self: *Editor, key: vaxis.Key) !void {
-    if (key.matches('i', .{})) {
+    if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
+        self.moveTo(self.posLeft(self.cursor));
+    } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
+        self.moveTo(self.posRight(self.cursor));
+    } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
+        self.moveVertical(1);
+    } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
+        self.moveVertical(-1);
+    } else if (key.matches('d', .{ .ctrl = true })) {
+        self.halfPage(1);
+    } else if (key.matches('u', .{ .ctrl = true })) {
+        self.halfPage(-1);
+    } else if (key.matches('i', .{})) {
         self.mode = .insert;
     } else if (key.matches('q', .{})) {
         self.should_quit = true;
@@ -75,10 +116,65 @@ pub fn draw(self: *Editor, win: vaxis.Window) void {
     win.clear();
     if (win.height < 3 or win.width < 8) return;
 
+    const text_height: usize = win.height - 2;
+
+    // Gutter: line numbers, right aligned, plus one space of padding.
+    const digits = numDigits(self.buffer.lineCount());
+    const gutter: usize = digits + 2;
+    const text_width: usize = win.width - gutter;
+
+    self.scrollToCursor(text_width, text_height);
+
+    var screen_row: usize = 0;
+    while (screen_row < text_height) : (screen_row += 1) {
+        const row = self.top + screen_row;
+        if (row >= self.buffer.lineCount()) break;
+        self.drawLine(win, row, @intCast(screen_row), gutter, digits);
+    }
+
     self.drawStatusLine(win);
     self.drawMessageLine(win);
 
+    // Place the terminal cursor on the editor cursor.
+    const cur = self.cursor;
+    if (cur.row >= self.top and cur.row - self.top < text_height and cur.col >= self.left) {
+        const cx = gutter + cur.col - self.left;
+        if (cx < win.width) {
+            win.showCursor(@intCast(cx), @intCast(cur.row - self.top));
+        }
+    }
     win.setCursorShape(if (self.mode == .insert) .beam else .block);
+}
+
+fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize, digits: usize) void {
+    // Line number.
+    var num_buf: [32]u8 = undefined;
+    const num = std.fmt.bufPrint(&num_buf, "{d}", .{row + 1}) catch unreachable;
+    const num_style: vaxis.Style = if (row == self.cursor.row)
+        .{ .fg = .{ .index = 15 } }
+    else
+        .{ .fg = .{ .index = 8 }, .dim = true };
+    var x: usize = 1 + digits - num.len;
+    for (num, 0..) |ch, i| {
+        win.writeCell(@intCast(x + i), y, .{
+            .char = .{ .grapheme = charGrapheme(ch), .width = 1 },
+            .style = num_style,
+        });
+    }
+
+    // The text itself, one cell per byte (we assume ASCII).
+    const l = self.buffer.line(row);
+    var col = self.left;
+    x = gutter;
+    while (col < l.len and x < win.width) : ({
+        col += 1;
+        x += 1;
+    }) {
+        win.writeCell(@intCast(x), y, .{
+            .char = .{ .grapheme = charGrapheme(l[col]), .width = 1 },
+            .style = .{},
+        });
+    }
 }
 
 fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
@@ -94,8 +190,21 @@ fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
     }
 
     var buf: [256]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, " {s}", .{self.mode.label()}) catch return;
-    writeText(win, 0, y, text, bar_style);
+    const left_text = std.fmt.bufPrint(&buf, " {s}  {s}{s}", .{
+        self.mode.label(),
+        self.buffer.path orelse "[scratch]",
+        if (self.buffer.modified) " [+]" else "",
+    }) catch return;
+    writeText(win, 0, y, left_text, bar_style);
+
+    var rbuf: [64]u8 = undefined;
+    const right_text = std.fmt.bufPrint(&rbuf, "{d}:{d} ", .{
+        self.cursor.row + 1,
+        self.cursor.col + 1,
+    }) catch return;
+    if (right_text.len < win.width) {
+        writeText(win, @intCast(win.width - right_text.len), y, right_text, bar_style);
+    }
 }
 
 fn drawMessageLine(self: *Editor, win: vaxis.Window) void {
@@ -124,4 +233,56 @@ fn writeText(win: vaxis.Window, x_start: u16, y: u16, text: []const u8, style: v
         });
         x += 1;
     }
+}
+
+fn numDigits(n: usize) usize {
+    var digits: usize = 1;
+    var value = n;
+    while (value >= 10) : (value /= 10) digits += 1;
+    return digits;
+}
+
+fn scrollToCursor(self: *Editor, text_width: usize, text_height: usize) void {
+    const cur = self.cursor;
+    if (cur.row < self.top) self.top = cur.row;
+    if (cur.row >= self.top + text_height) self.top = cur.row - text_height + 1;
+    if (cur.col < self.left) self.left = cur.col;
+    if (cur.col >= self.left + text_width) self.left = cur.col - text_width + 1;
+}
+
+// ------------------------------------------------------------------------------------
+//  Movement
+// ------------------------------------------------------------------------------------
+
+fn moveTo(self: *Editor, pos: Pos) void {
+    self.cursor = self.buffer.clamp(pos);
+    self.goal_col = self.cursor.col;
+}
+
+fn posLeft(self: *Editor, pos: Pos) Pos {
+    _ = self;
+    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    return pos;
+}
+
+fn posRight(self: *Editor, pos: Pos) Pos {
+    if (pos.col < self.buffer.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    return pos;
+}
+
+fn moveVertical(self: *Editor, delta: isize) void {
+    const row_i: isize = @as(isize, @intCast(self.cursor.row)) + delta;
+    const last: isize = @intCast(self.buffer.lineCount() - 1);
+    const row: usize = @intCast(std.math.clamp(row_i, 0, last));
+    const goal = self.goal_col;
+    self.moveTo(.{ .row = row, .col = goal });
+    // moveTo clamps the column; remember the column we aimed for.
+    self.goal_col = goal;
+}
+
+fn halfPage(self: *Editor, sign: isize) void {
+    const jump: isize = 15;
+    self.moveVertical(sign * jump);
 }

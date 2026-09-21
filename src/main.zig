@@ -14,6 +14,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.gpa;
 
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
     // 1. A TTY: opens /dev/tty and puts the terminal in raw mode.
     var write_buffer: [8192]u8 = undefined;
     var tty: vaxis.Tty = try .init(io, &write_buffer);
@@ -31,8 +33,10 @@ pub fn main(init: std.process.Init) !void {
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
 
-    var editor: Editor = .init(alloc, io);
+    var editor: Editor = try .init(alloc, io);
     defer editor.deinit();
+
+    if (args.len > 1) try editor.open(args[1]);
 
     while (!editor.should_quit) {
         // Block until at least one event arrives...
