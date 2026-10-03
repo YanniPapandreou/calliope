@@ -22,6 +22,34 @@ pub const Mode = enum {
     }
 };
 
+/// A helix-style selection: a range from `anchor` to `head`, both
+/// inclusive. The cursor is always drawn at `head`. When `anchor == head`
+/// the selection is a single character wide (helix has no zero-width
+/// selections).
+pub const Selection = struct {
+    anchor: Pos = .{},
+    head: Pos = .{},
+
+    pub fn collapse(self: *Selection) void {
+        self.anchor = self.head;
+    }
+
+    pub fn min(self: Selection) Pos {
+        return if (Pos.lessThan(self.head, self.anchor)) self.head else self.anchor;
+    }
+
+    pub fn max(self: Selection) Pos {
+        return if (Pos.lessThan(self.head, self.anchor)) self.anchor else self.head;
+    }
+
+    pub fn contains(self: Selection, pos: Pos) bool {
+        const lo = self.min();
+        const hi = self.max();
+        // lo <= pos <= hi
+        return !Pos.lessThan(pos, lo) and !Pos.lessThan(hi, pos);
+    }
+};
+
 alloc: std.mem.Allocator,
 io: std.Io,
 buffer: Buffer,
@@ -30,7 +58,7 @@ top: usize = 0,
 /// First buffer column visible in the text area (horizontal scroll offset).
 left: usize = 0,
 mode: Mode = .normal,
-cursor: Pos = .{},
+sel: Selection = .{},
 /// The column we *want* to be in when moving vertically through short lines.
 goal_col: usize = 0,
 should_quit: bool = false,
@@ -83,17 +111,30 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
 
 fn normalKey(self: *Editor, key: vaxis.Key) !void {
     if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
-        self.moveTo(self.posLeft(self.cursor));
+        self.moveTo(self.posLeft(self.sel.head), false);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
-        self.moveTo(self.posRight(self.cursor));
+        self.moveTo(self.posRight(self.sel.head), false);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-        self.moveVertical(1);
+        self.moveVertical(1, false);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
-        self.moveVertical(-1);
+        self.moveVertical(-1, false);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1);
     } else if (key.matches('u', .{ .ctrl = true })) {
         self.halfPage(-1);
+    }
+    // Word motions: these *extend* from where the cursor was, forming
+    // a selection over the text they moved across.
+    else if (key.matches('w', .{})) {
+        self.wordForward();
+    } else if (key.matches('e', .{})) {
+        self.wordEnd();
+    } else if (key.matches('b', .{})) {
+        self.wordBackward();
+    }
+    // Selections
+    else if (key.matches('x', .{})) {
+        self.selectLine();
     } else if (key.matches('i', .{})) {
         self.mode = .insert;
     } else if (key.matches('q', .{})) {
@@ -102,6 +143,12 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         self.should_quit = true;
     } else if (key.matches('g', .{})) {
         self.mode = .goto;
+    } else if (key.matches(';', .{})) {
+        self.sel.collapse();
+    } else if (key.matches(';', .{ .alt = true })) {
+        std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+    } else if (key.matches(vaxis.Key.escape, .{})) {
+        self.sel.collapse();
     }
 }
 
@@ -116,16 +163,16 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
 fn gotoKey(self: *Editor, key: vaxis.Key) !void {
     self.mode = .normal;
     if (key.matches('g', .{})) {
-        self.moveTo(.{ .row = 0, .col = 0 });
+        self.moveTo(.{ .row = 0, .col = 0 }, false);
     } else if (key.matches('e', .{})) {
         const row = self.buffer.lineCount() - 1;
-        self.moveTo(.{ .row = row, .col = self.buffer.lineLen(row) });
+        self.moveTo(.{ .row = row, .col = self.buffer.lineLen(row) }, false);
     } else if (key.matches('h', .{})) {
-        self.moveTo(.{ .row = self.cursor.row, .col = 0 });
+        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, false);
     } else if (key.matches('l', .{})) {
-        self.moveTo(.{ .row = self.cursor.row, .col = self.buffer.lineLen(self.cursor.row) });
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
     } else if (key.matches('s', .{})) {
-        self.moveTo(.{ .row = self.cursor.row, .col = self.firstNonBlank(self.cursor.row) });
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
     }
 }
 
@@ -140,6 +187,8 @@ fn firstNonBlank(self: *Editor, row: usize) usize {
 // ------------------------------------------------------------------------------------
 //  Drawing
 // ------------------------------------------------------------------------------------
+
+const selection_style: vaxis.Style = .{ .reverse = true };
 
 pub fn draw(self: *Editor, win: vaxis.Window) void {
     win.clear();
@@ -165,11 +214,11 @@ pub fn draw(self: *Editor, win: vaxis.Window) void {
     self.drawMessageLine(win);
 
     // Place the terminal cursor on the editor cursor.
-    const cur = self.cursor;
-    if (cur.row >= self.top and cur.row - self.top < text_height and cur.col >= self.left) {
-        const cx = gutter + cur.col - self.left;
+    const head = self.sel.head;
+    if (head.row >= self.top and head.row - self.top < text_height and head.col >= self.left) {
+        const cx = gutter + head.col - self.left;
         if (cx < win.width) {
-            win.showCursor(@intCast(cx), @intCast(cur.row - self.top));
+            win.showCursor(@intCast(cx), @intCast(head.row - self.top));
         }
     }
     win.setCursorShape(if (self.mode == .insert) .beam else .block);
@@ -179,7 +228,7 @@ fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize,
     // Line number.
     var num_buf: [32]u8 = undefined;
     const num = std.fmt.bufPrint(&num_buf, "{d}", .{row + 1}) catch unreachable;
-    const num_style: vaxis.Style = if (row == self.cursor.row)
+    const num_style: vaxis.Style = if (row == self.sel.head.row)
         .{ .fg = .{ .index = 15 } }
     else
         .{ .fg = .{ .index = 8 }, .dim = true };
@@ -193,15 +242,28 @@ fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize,
 
     // The text itself, one cell per byte (we assume ASCII).
     const l = self.buffer.line(row);
+    const show_sel = !Pos.eql(self.sel.anchor, self.sel.head);
     var col = self.left;
     x = gutter;
-    while (col < l.len and x < win.width) : ({
+    while (col <= l.len and x < win.width) : ({
         col += 1;
         x += 1;
     }) {
+        const selected = show_sel and self.sel.contains(.{ .row = row, .col = col });
+        if (col == l.len) {
+            // The implicit newline: draw a selected blank so line-wise
+            // selections are visible past the last character.
+            if (selected) {
+                win.writeCell(@intCast(x), y, .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = selection_style,
+                });
+            }
+            break;
+        }
         win.writeCell(@intCast(x), y, .{
             .char = .{ .grapheme = charGrapheme(l[col]), .width = 1 },
-            .style = .{},
+            .style = if (selected) selection_style else .{},
         });
     }
 }
@@ -228,8 +290,8 @@ fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
 
     var rbuf: [64]u8 = undefined;
     const right_text = std.fmt.bufPrint(&rbuf, "{d}:{d} ", .{
-        self.cursor.row + 1,
-        self.cursor.col + 1,
+        self.sel.head.row + 1,
+        self.sel.head.col + 1,
     }) catch return;
     if (right_text.len < win.width) {
         writeText(win, @intCast(win.width - right_text.len), y, right_text, bar_style);
@@ -272,20 +334,39 @@ fn numDigits(n: usize) usize {
 }
 
 fn scrollToCursor(self: *Editor, text_width: usize, text_height: usize) void {
-    const cur = self.cursor;
+    const cur = self.sel.head;
     if (cur.row < self.top) self.top = cur.row;
     if (cur.row >= self.top + text_height) self.top = cur.row - text_height + 1;
     if (cur.col < self.left) self.left = cur.col;
     if (cur.col >= self.left + text_width) self.left = cur.col - text_width + 1;
 }
 
+const CharClass = enum { space, word, punct };
+
+fn classify(ch: u8) CharClass {
+    if (ch == ' ') return .space;
+    if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
+    return .punct;
+}
+
+/// The class of the character at `pos`, treating the implicit newline
+/// as whitespace.
+fn classAt(self: *Editor, pos: Pos) CharClass {
+    const l = self.buffer.line(pos.row);
+    if (pos.col >= l.len) return .space;
+    return classify(l[pos.col]);
+}
+
 // ------------------------------------------------------------------------------------
 //  Movement
 // ------------------------------------------------------------------------------------
 
-fn moveTo(self: *Editor, pos: Pos) void {
-    self.cursor = self.buffer.clamp(pos);
-    self.goal_col = self.cursor.col;
+/// Move the cursor (the selection head) to `pos`. When `extend` is false
+/// the anchor follows, collapsing the selection.
+fn moveTo(self: *Editor, pos: Pos, extend: bool) void {
+    self.sel.head = self.buffer.clamp(pos);
+    if (!extend) self.sel.anchor = self.sel.head;
+    self.goal_col = self.sel.head.col;
 }
 
 fn posLeft(self: *Editor, pos: Pos) Pos {
@@ -301,17 +382,119 @@ fn posRight(self: *Editor, pos: Pos) Pos {
     return pos;
 }
 
-fn moveVertical(self: *Editor, delta: isize) void {
-    const row_i: isize = @as(isize, @intCast(self.cursor.row)) + delta;
+fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
+    const head = self.sel.head;
+    const row_i: isize = @as(isize, @intCast(head.row)) + delta;
     const last: isize = @intCast(self.buffer.lineCount() - 1);
     const row: usize = @intCast(std.math.clamp(row_i, 0, last));
     const goal = self.goal_col;
-    self.moveTo(.{ .row = row, .col = goal });
+    self.moveTo(.{ .row = row, .col = goal }, extend);
     // moveTo clamps the column; remember the column we aimed for.
     self.goal_col = goal;
 }
 
 fn halfPage(self: *Editor, sign: isize) void {
     const jump: isize = 15;
-    self.moveVertical(sign * jump);
+    self.moveVertical(sign * jump, false);
+}
+
+/// `x`: select the whole current line; press again to extend downwards.
+fn selectLine(self: *Editor) void {
+    const lo = self.sel.min();
+    var hi = self.sel.max();
+    const full_line = self.sel.anchor.col == 0 and
+        lo.row == self.sel.anchor.row and
+        hi.col >= self.buffer.lineLen(hi.row);
+    if (full_line and hi.row + 1 < self.buffer.lineCount()) {
+        hi.row += 1;
+    }
+    self.sel.anchor = .{ .row = lo.row, .col = 0 };
+    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
+    self.goal_col = self.sel.head.col;
+}
+
+fn posForward(self: *Editor, pos: Pos) ?Pos {
+    if (pos.col < self.buffer.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    if (pos.row + 1 < self.buffer.lineCount()) {
+        return .{ .row = pos.row + 1, .col = 0 };
+    }
+    return null;
+}
+
+fn posBackward(self: *Editor, pos: Pos) ?Pos {
+    if (pos.col > 0) {
+        return .{ .row = pos.row, .col = pos.col - 1 };
+    }
+    if (pos.row > 0) {
+        return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
+    }
+    return null;
+}
+
+/// `w`: select from the cursor through the rest of the current word and
+/// any whitespace after it, stopping just before the next word starts.
+fn wordForward(self: *Editor) void {
+    var head = self.sel.head;
+    const anchor = head;
+    // Step off the current position first.
+    head = self.posForward(head) orelse return;
+    // If we landed on whitespace, skip to the next word...
+    while (self.classAt(head) == .space) {
+        head = self.posForward(head) orelse break;
+    }
+    // ...ride that word to its last character...
+    const class = self.classAt(head);
+    if (class != .space) {
+        while (true) {
+            const next = self.posForward(head) orelse break;
+            if (self.classAt(next) != class) break;
+            head = next;
+        }
+    }
+    // ...and take the whitespace after it, stopping short of the next word.
+    while (true) {
+        const next = self.posForward(head) orelse break;
+        if (self.classAt(next) != .space) break;
+        head = next;
+    }
+    self.sel = .{ .anchor = anchor, .head = head };
+    self.goal_col = head.col;
+}
+
+/// `e`: select from the cursor to the end of the current/next word.
+fn wordEnd(self: *Editor) void {
+    var head = self.sel.head;
+    const anchor = head;
+    head = self.posForward(head) orelse return;
+    while (self.classAt(head) == .space) {
+        head = self.posForward(head) orelse return;
+    }
+    const class = self.classAt(head);
+    while (true) {
+        const next = self.posForward(head) orelse break;
+        if (self.classAt(next) != class) break;
+        head = next;
+    }
+    self.sel = .{ .anchor = anchor, .head = head };
+    self.goal_col = head.col;
+}
+
+/// `b`: select from the cursor back to the start of the current/previous word.
+fn wordBackward(self: *Editor) void {
+    var head = self.sel.head;
+    const anchor = head;
+    head = self.posBackward(head) orelse return;
+    while (self.classAt(head) == .space) {
+        head = self.posBackward(head) orelse return;
+    }
+    const class = self.classAt(head);
+    while (true) {
+        const prev = self.posBackward(head) orelse break;
+        if (self.classAt(prev) != class) break;
+        head = prev;
+    }
+    self.sel = .{ .anchor = anchor, .head = head };
+    self.goal_col = head.col;
 }
