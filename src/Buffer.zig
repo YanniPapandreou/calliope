@@ -124,3 +124,177 @@ pub fn setPath(self: *Buffer, path: []const u8) !void {
     if (self.path) |p| self.alloc.free(p);
     self.path = owned;
 }
+
+/// Insert `text` (no newlines allowed) at `pos`.
+pub fn insertSlice(self: *Buffer, pos: Pos, text: []const u8) !void {
+    std.debug.assert(std.mem.indexOfScalar(u8, text, '\n') == null);
+    try self.lines.items[pos.row].insertSlice(self.alloc, pos.col, text);
+    self.modified = true;
+}
+
+/// Split the line at `pos` in two, as if a newline was typed.
+pub fn splitLine(self: *Buffer, pos: Pos) !void {
+    const l = &self.lines.items[pos.row];
+    var rest: Line = .empty;
+    errdefer rest.deinit(self.alloc);
+    try rest.appendSlice(self.alloc, l.items[pos.col..]);
+    try self.lines.insert(self.alloc, pos.row + 1, rest);
+    // Careful: `insert` may move the lines in memory, so re-index.
+    self.lines.items[pos.row].shrinkRetainingCapacity(pos.col);
+    self.modified = true;
+}
+
+/// Delete the inclusive range [start, end]. A position with
+/// `col == lineLen(row)` addresses the newline at the end of that row, so
+/// deleting it joins two lines.
+pub fn deleteRange(self: *Buffer, a: Pos, b: Pos) !void {
+    var start = self.clamp(a);
+    var end = self.clamp(b);
+    if (Pos.lessThan(end, start)) std.mem.swap(Pos, &start, &end);
+    self.modified = true;
+
+    // Simple case: the range stays inside one line and does not touch
+    // the newline.
+    if (start.row == end.row and end.col < self.lineLen(end.row)) {
+        try self.lines.items[start.row].replaceRange(
+            self.alloc,
+            start.col,
+            end.col + 1 - start.col,
+            &.{},
+        );
+        return;
+    }
+
+    // The range ends either on the newline of `end.row` (the tail we keep
+    // comes from the *next* line) or inside `end.row`.
+    var tail: Line = .empty;
+    defer tail.deinit(self.alloc);
+    var last_deleted_row = end.row;
+    if (end.col >= self.lineLen(end.row)) {
+        if (end.row + 1 < self.lineCount()) {
+            last_deleted_row = end.row + 1;
+            try tail.appendSlice(self.alloc, self.line(end.row + 1));
+        }
+    } else {
+        try tail.appendSlice(self.alloc, self.line(end.row)[end.col + 1 ..]);
+    }
+
+    // Keep everything before the range, then append the tail.
+    self.lines.items[start.row].shrinkRetainingCapacity(start.col);
+    try self.lines.items[start.row].appendSlice(self.alloc, tail.items);
+
+    // Remove the fully-consumed rows.
+    var row = last_deleted_row;
+    while (row > start.row) : (row -= 1) {
+        var removed = self.lines.orderedRemove(row);
+        removed.deinit(self.alloc);
+    }
+}
+/// Copy the inclusive range [start, end] into a newly allocated string.
+/// Newlines are included where the range crosses line ends.
+pub fn copyRange(self: *const Buffer, a: Pos, b: Pos, alloc: std.mem.Allocator) ![]u8 {
+    var start = self.clamp(a);
+    var end = self.clamp(b);
+    if (Pos.lessThan(end, start)) std.mem.swap(Pos, &start, &end);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var row = start.row;
+    while (row <= end.row) : (row += 1) {
+        const l = self.line(row);
+        const from = if (row == start.row) start.col else 0;
+        const to = if (row == end.row) @min(end.col + 1, l.len) else l.len;
+        if (from < to) try out.appendSlice(alloc, l[from..to]);
+        const newline_included = row < end.row or end.col >= l.len;
+        if (newline_included) try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Insert text that may contain newlines at `pos`. Returns the position
+/// just after the inserted text.
+pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
+    var cur = self.clamp(pos);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (it.next()) |chunk| {
+        if (!first) {
+            try self.splitLine(cur);
+            cur = .{ .row = cur.row + 1, .col = 0 };
+        }
+        first = false;
+        try self.insertSlice(cur, chunk);
+        cur.col += chunk.len;
+    }
+    self.modified = true;
+    return cur;
+}
+
+/// Write the buffer to `self.path`. Returns the number of bytes written.
+pub fn save(self: *Buffer, io: std.Io) !usize {
+    const path = self.path orelse return error.NoFileName;
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(self.alloc);
+    for (self.lines.items) |l| {
+        try text.appendSlice(self.alloc, l.items);
+        try text.append(self.alloc, '\n');
+    }
+
+    // TODO: Production-grade saving writes to a temp file and renames it
+    // over the original, so a crash mid-write can't destroy the file
+    // — Dir.createFileAtomic exists for exactly this.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = text.items,
+    });
+    self.modified = false;
+    return text.items.len;
+}
+
+test "deleteRange within a line" {
+    var buf: Buffer = try .init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "hello world");
+    try buf.deleteRange(.{ .col = 5 }, .{ .col = 10 });
+    try std.testing.expectEqualStrings("hello", buf.line(0));
+}
+
+test "deleting the newline joins lines" {
+    var buf: Buffer = try .init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "one\ntwo");
+    try buf.deleteRange(.{ .col = 3 }, .{ .col = 3 });
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("onetwo", buf.line(0));
+}
+
+test "deleteRange across lines" {
+    var buf: Buffer = try .init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "alpha\nbeta\ngamma");
+    try buf.deleteRange(.{ .row = 0, .col = 2 }, .{ .row = 2, .col = 1 });
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("almma", buf.line(0));
+}
+
+test "delete a whole line including its newline" {
+    var buf: Buffer = try .init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "one\ntwo\nthree");
+    // x on line 1 selects (1,0) ..= (1,3): "two" plus its newline
+    try buf.deleteRange(.{ .row = 1, .col = 0 }, .{ .row = 1, .col = 3 });
+    try std.testing.expectEqual(2, buf.lineCount());
+    try std.testing.expectEqualStrings("one", buf.line(0));
+    try std.testing.expectEqualStrings("three", buf.line(1));
+}
+
+test "copyRange round trips through insertText" {
+    var buf: Buffer = try .init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "one\ntwo\nthree");
+    const text = try buf.copyRange(.{ .row = 0, .col = 1 }, .{ .row = 1, .col = 1 }, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("ne\ntw", text);
+}

@@ -12,12 +12,14 @@ pub const Mode = enum {
     normal,
     insert,
     goto, // minor mode entered by pressing `g` in normal mode
+    command, // entered with `:`
 
     pub fn label(self: Mode) []const u8 {
         return switch (self) {
             .normal => "NOR",
             .insert => "INS",
             .goto => "NOR",
+            .command => "CMD",
         };
     }
 };
@@ -64,6 +66,10 @@ goal_col: usize = 0,
 should_quit: bool = false,
 /// One-line message shown at the bottom of the screen.
 status: std.ArrayList(u8) = .empty,
+/// The yank register used by `y` and `p`.
+register: std.ArrayList(u8) = .empty,
+/// Contents of the `:` command line while in command mode.
+cmd: std.ArrayList(u8) = .empty,
 
 pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
     return .{
@@ -76,6 +82,8 @@ pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
 pub fn deinit(self: *Editor) void {
     self.buffer.deinit();
     self.status.deinit(self.alloc);
+    self.register.deinit(self.alloc);
+    self.cmd.deinit(self.alloc);
     self.* = undefined;
 }
 
@@ -106,6 +114,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
         .normal => try self.normalKey(key),
         .insert => try self.insertKey(key),
         .goto => try self.gotoKey(key),
+        .command => try self.commandKey(key),
     }
 }
 
@@ -135,14 +144,51 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Selections
     else if (key.matches('x', .{})) {
         self.selectLine();
-    } else if (key.matches('i', .{})) {
-        self.mode = .insert;
-    } else if (key.matches('q', .{})) {
-        self.should_quit = true;
+    }
+    // Changes
+    else if (key.matches('d', .{})) {
+        try self.deleteSelection(true);
+    } else if (key.matches('c', .{})) {
+        try self.deleteSelection(true);
+        self.enterInsert();
+    }
+    // Yanking/Pasting
+    else if (key.matches('y', .{})) {
+        try self.yank();
+    } else if (key.matches('p', .{})) {
+        try self.paste(.after);
+    } else if (key.matches('P', .{})) {
+        try self.paste(.before);
+    }
+    // Entering insert mode
+    else if (key.matches('i', .{})) {
+        self.moveTo(self.sel.min(), false);
+        self.enterInsert();
+    } else if (key.matches('a', .{})) {
+        var pos = self.sel.max();
+        pos.col = @min(pos.col + 1, self.buffer.lineLen(pos.row));
+        self.moveTo(pos, false);
+        self.enterInsert();
+    } else if (key.matches('I', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
+        self.enterInsert();
+    } else if (key.matches('o', .{})) {
+        const row = self.sel.head.row;
+        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
+        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
+        self.enterInsert();
+    } else if (key.matches('O', .{})) {
+        const row = self.sel.head.row;
+        try self.buffer.splitLine(.{ .row = row, .col = 0 });
+        self.moveTo(.{ .row = row, .col = 0 }, false);
+        self.enterInsert();
     } else if (key.matches('c', .{ .ctrl = true })) {
         self.should_quit = true;
     } else if (key.matches('g', .{})) {
         self.mode = .goto;
+    } else if (key.matches(':', .{})) {
+        self.mode = .command;
+        self.cmd.clearRetainingCapacity();
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
     } else if (key.matches(';', .{ .alt = true })) {
@@ -152,12 +198,41 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
+fn enterInsert(self: *Editor) void {
+    self.mode = .insert;
+    self.sel.collapse();
+}
+
 fn insertKey(self: *Editor, key: vaxis.Key) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
         self.mode = .normal;
+        self.sel.collapse();
+    } else if (key.matches(vaxis.Key.enter, .{})) {
+        try self.buffer.splitLine(self.sel.head);
+        self.moveTo(.{ .row = self.sel.head.row + 1, .col = 0 }, false);
+    } else if (key.matches(vaxis.Key.backspace, .{})) {
+        const head = self.sel.head;
+        const prev = self.posBackward(head) orelse return;
+        try self.buffer.deleteRange(prev, prev);
+        self.moveTo(prev, false);
+    } else if (key.matches(vaxis.Key.tab, .{})) {
+        try self.insertBytes("    ");
+    } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
+        switch (key.codepoint) {
+            vaxis.Key.left => self.moveTo(self.posLeft(self.sel.head), false),
+            vaxis.Key.right => self.moveTo(self.posRight(self.sel.head), false),
+            vaxis.Key.up => self.moveVertical(-1, false),
+            vaxis.Key.down => self.moveVertical(1, false),
+            else => unreachable,
+        }
     } else if (key.text) |text| {
-        try self.setStatus("you typed: {s}", .{text});
+        try self.insertBytes(text);
     }
+}
+
+fn insertBytes(self: *Editor, text: []const u8) !void {
+    try self.buffer.insertSlice(self.sel.head, text);
+    self.moveTo(.{ .row = self.sel.head.row, .col = self.sel.head.col + text.len }, false);
 }
 
 fn gotoKey(self: *Editor, key: vaxis.Key) !void {
@@ -182,6 +257,52 @@ fn firstNonBlank(self: *Editor, row: usize) usize {
         if (ch != ' ') return i;
     }
     return 0;
+}
+
+fn commandKey(self: *Editor, key: vaxis.Key) !void {
+    if (key.matches(vaxis.Key.escape, .{})) {
+        self.mode = .normal;
+    } else if (key.matches(vaxis.Key.enter, .{})) {
+        self.mode = .normal;
+        try self.runCommand();
+    } else if (key.matches(vaxis.Key.backspace, .{})) {
+        if (self.cmd.items.len == 0) {
+            self.mode = .normal;
+        } else {
+            _ = self.cmd.pop();
+        }
+    } else if (key.text) |text| {
+        try self.cmd.appendSlice(self.alloc, text);
+    }
+}
+
+fn runCommand(self: *Editor) !void {
+    var it = std.mem.tokenizeScalar(u8, self.cmd.items, ' ');
+    const name = it.next() orelse return;
+    const arg = it.next();
+
+    if (std.mem.eql(u8, name, "q")) {
+        if (self.buffer.modified) {
+            try self.setStatus("unsaved changes (use :q! to discard)", .{});
+        } else {
+            self.should_quit = true;
+        }
+    } else if (std.mem.eql(u8, name, "q!")) {
+        self.should_quit = true;
+    } else if (std.mem.eql(u8, name, "w") or std.mem.eql(u8, name, "wq")) {
+        if (arg) |path| try self.buffer.setPath(path);
+        const written = self.buffer.save(self.io) catch |err| switch (err) {
+            error.NoFileName => {
+                try self.setStatus("no file name (use :w <path>)", .{});
+                return;
+            },
+            else => return err,
+        };
+        try self.setStatus("\"{s}\" {d} bytes written ", .{ self.buffer.path.?, written });
+        if (std.mem.eql(u8, name, "wq")) self.should_quit = true;
+    } else {
+        try self.setStatus("unknown command: {s}", .{name});
+    }
 }
 
 // ------------------------------------------------------------------------------------
@@ -213,15 +334,20 @@ pub fn draw(self: *Editor, win: vaxis.Window) void {
     self.drawStatusLine(win);
     self.drawMessageLine(win);
 
-    // Place the terminal cursor on the editor cursor.
-    const head = self.sel.head;
-    if (head.row >= self.top and head.row - self.top < text_height and head.col >= self.left) {
-        const cx = gutter + head.col - self.left;
-        if (cx < win.width) {
-            win.showCursor(@intCast(cx), @intCast(head.row - self.top));
+    // Place the terminal cursor on the selection head.
+    if (self.mode == .command) {
+        win.showCursor(@intCast(@min(self.cmd.items.len + 1, win.width - 1)), win.height - 1);
+        win.setCursorShape(.beam);
+    } else {
+        const head = self.sel.head;
+        if (head.row >= self.top and head.row - self.top < text_height and head.col >= self.left) {
+            const cx = gutter + head.col - self.left;
+            if (cx < win.width) {
+                win.showCursor(@intCast(cx), @intCast(head.row - self.top));
+            }
         }
+        win.setCursorShape(if (self.mode == .insert) .beam else .block);
     }
-    win.setCursorShape(if (self.mode == .insert) .beam else .block);
 }
 
 fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize, digits: usize) void {
@@ -299,7 +425,14 @@ fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
 }
 
 fn drawMessageLine(self: *Editor, win: vaxis.Window) void {
-    writeText(win, 0, win.height - 1, self.status.items, .{});
+    const y: u16 = win.height - 1;
+    if (self.mode == .command) {
+        var buf: [256]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, ":{s}", .{self.cmd.items}) catch return;
+        writeText(win, 0, y, text, .{});
+    } else {
+        writeText(win, 0, y, self.status.items, .{});
+    }
 }
 
 /// A stable slice for every ASCII character, so cells can point at it.
@@ -497,4 +630,45 @@ fn wordBackward(self: *Editor) void {
     }
     self.sel = .{ .anchor = anchor, .head = head };
     self.goal_col = head.col;
+}
+
+// ------------------------------------------------------------------------------------
+//  Changes
+// ------------------------------------------------------------------------------------
+
+fn deleteSelection(self: *Editor, yank_first: bool) !void {
+    if (yank_first) try self.yankQuiet();
+    const start = self.sel.min();
+    try self.buffer.deleteRange(start, self.sel.max());
+    self.moveTo(start, false);
+}
+
+fn yankQuiet(self: *Editor) !void {
+    const text = try self.buffer.copyRange(self.sel.min(), self.sel.max(), self.alloc);
+    defer self.alloc.free(text);
+    self.register.clearRetainingCapacity();
+    try self.register.appendSlice(self.alloc, text);
+}
+
+fn yank(self: *Editor) !void {
+    try self.yankQuiet();
+    try self.setStatus("yanked {d} bytes", .{self.register.items.len});
+}
+
+fn paste(self: *Editor, where: enum { before, after }) !void {
+    if (self.register.items.len == 0) return;
+    const target = switch (where) {
+        .before => self.sel.min(),
+        .after => self.posForwardOrEnd(self.sel.max()),
+    };
+    _ = try self.buffer.insertText(target, self.register.items);
+    self.moveTo(target, false);
+}
+
+fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
+    return self.posForward(pos) orelse pos;
+}
+
+test {
+    _ = Buffer;
 }
