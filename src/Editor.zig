@@ -11,6 +11,7 @@ const Editor = @This();
 pub const Mode = enum {
     normal,
     insert,
+    select,
     goto, // minor mode entered by pressing `g` in normal mode
     command, // entered with `:`
 
@@ -18,6 +19,7 @@ pub const Mode = enum {
         return switch (self) {
             .normal => "NOR",
             .insert => "INS",
+            .select => "SEL",
             .goto => "NOR",
             .command => "CMD",
         };
@@ -113,6 +115,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
     switch (self.mode) {
         .normal => try self.normalKey(key),
         .insert => try self.insertKey(key),
+        .select => try self.selectKey(key),
         .goto => try self.gotoKey(key),
         .command => try self.commandKey(key),
     }
@@ -129,9 +132,9 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
         self.moveVertical(-1, false);
     } else if (key.matches('d', .{ .ctrl = true })) {
-        self.halfPage(1);
+        self.halfPage(1, false);
     } else if (key.matches('u', .{ .ctrl = true })) {
-        self.halfPage(-1);
+        self.halfPage(-1, false);
     }
     // Word motions: these *extend* from where the cursor was, forming a
     // selection over the text they moved across.
@@ -188,6 +191,10 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         try self.buffer.splitLine(.{ .row = row, .col = 0 });
         self.moveTo(.{ .row = row, .col = 0 }, false);
         self.enterInsert();
+    }
+    // Select mode
+    else if (key.matches('v', .{})) {
+        self.mode = .select;
     }
     // Minor modes
     else if (key.matches('g', .{})) {
@@ -250,6 +257,26 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
 fn insertBytes(self: *Editor, text: []const u8) !void {
     try self.buffer.insertSlice(self.sel.head, text);
     self.moveTo(.{ .row = self.sel.head.row, .col = self.sel.head.col + text.len }, false);
+}
+
+fn selectKey(self: *Editor, key: vaxis.Key) !void {
+    if (key.matches(vaxis.Key.escape, .{})) {
+        self.mode = .normal;
+    }
+    // motions which extend selections
+    else if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
+        self.moveTo(self.posLeft(self.sel.head), true);
+    } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
+        self.moveTo(self.posRight(self.sel.head), true);
+    } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
+        self.moveVertical(1, true);
+    } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
+        self.moveVertical(-1, true);
+    } else if (key.matches('d', .{ .ctrl = true })) {
+        self.halfPage(1, true);
+    } else if (key.matches('u', .{ .ctrl = true })) {
+        self.halfPage(-1, true);
+    }
 }
 
 fn commandKey(self: *Editor, key: vaxis.Key) !void {
@@ -339,11 +366,11 @@ fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
     self.goal_col = goal;
 }
 
-fn halfPage(self: *Editor, sign: isize) void {
+fn halfPage(self: *Editor, sign: isize, extend: bool) void {
     // Roughly half a screen; the exact height lives in draw(), a plain
     // number keeps the key handler independent of the terminal size.
     const jump: isize = 15;
-    self.moveVertical(sign * jump, false);
+    self.moveVertical(sign * jump, extend);
 }
 
 fn firstNonBlank(self: *Editor, row: usize) usize {
