@@ -3,8 +3,11 @@ const vaxis = @import("vaxis");
 
 const Editor = @import("Editor.zig");
 
+/// Restore the terminal before printing panic messages.
 pub const panic = vaxis.panic_handler;
 
+/// Every event our application cares about. The vaxis event loop posts a
+/// variant whenever the corresponding field exists in this union.
 const Event = union(enum) {
     key_press: vaxis.Key,
     winsize: vaxis.Winsize,

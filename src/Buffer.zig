@@ -1,4 +1,9 @@
 //! A text buffer: the in-memory representation of the file being edited.
+//!
+//! The buffer stores the text as a list of lines. Every line is a growable
+//! array of bytes. Between every pair of lines there is an *implicit*
+//! newline: position `(row, line_len)` addresses that newline character.
+//! This makes deleting across line boundaries fall out naturally.
 
 const std = @import("std");
 
@@ -61,14 +66,6 @@ pub fn lineLen(self: *const Buffer, row: usize) usize {
     return self.line(row).len;
 }
 
-/// Clamp a position so it addresses at most the implicit newline of a
-/// valid row.
-pub fn clamp(self: *const Buffer, pos: Pos) Pos {
-    const row = @min(pos.row, self.lineCount() - 1);
-    const col = @min(pos.col, self.lineLen(row));
-    return .{ .row = row, .col = col };
-}
-
 /// Replace the buffer contents with the contents of the file at `path`.
 /// Tabs are expanded to spaces to keep the rendering code simple.
 pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
@@ -91,7 +88,7 @@ pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
         errdefer l.deinit(self.alloc);
         for (trimmed) |ch| {
             if (ch == '\t') {
-                // Cheat: expand tabs so one byte == one screen column
+                // Cheat: expand tabs so one byte == one screen column.
                 const width = 4 - (l.items.len % 4);
                 try l.appendNTimes(self.alloc, ' ', width);
             } else {
@@ -119,10 +116,36 @@ fn lastLineLen(self: *const Buffer) usize {
     return self.lines.items[self.lines.items.len - 1].items.len;
 }
 
+/// Write the buffer to `self.path`. Returns the number of bytes written.
+pub fn save(self: *Buffer, io: std.Io) !usize {
+    const path = self.path orelse return error.NoFileName;
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(self.alloc);
+    for (self.lines.items) |l| {
+        try text.appendSlice(self.alloc, l.items);
+        try text.append(self.alloc, '\n');
+    }
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = text.items,
+    });
+    self.modified = false;
+    return text.items.len;
+}
+
 pub fn setPath(self: *Buffer, path: []const u8) !void {
     const owned = try self.alloc.dupe(u8, path);
     if (self.path) |p| self.alloc.free(p);
     self.path = owned;
+}
+
+/// Clamp a position so it addresses at most the implicit newline of a
+/// valid row.
+pub fn clamp(self: *const Buffer, pos: Pos) Pos {
+    const row = @min(pos.row, self.lineCount() - 1);
+    return .{ .row = row, .col = @min(pos.col, self.lineLen(row)) };
 }
 
 /// Insert `text` (no newlines allowed) at `pos`.
@@ -190,6 +213,7 @@ pub fn deleteRange(self: *Buffer, a: Pos, b: Pos) !void {
         removed.deinit(self.alloc);
     }
 }
+
 /// Copy the inclusive range [start, end] into a newly allocated string.
 /// Newlines are included where the range crosses line ends.
 pub fn copyRange(self: *const Buffer, a: Pos, b: Pos, alloc: std.mem.Allocator) ![]u8 {
@@ -229,28 +253,6 @@ pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
     }
     self.modified = true;
     return cur;
-}
-
-/// Write the buffer to `self.path`. Returns the number of bytes written.
-pub fn save(self: *Buffer, io: std.Io) !usize {
-    const path = self.path orelse return error.NoFileName;
-
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(self.alloc);
-    for (self.lines.items) |l| {
-        try text.appendSlice(self.alloc, l.items);
-        try text.append(self.alloc, '\n');
-    }
-
-    // TODO: Production-grade saving writes to a temp file and renames it
-    // over the original, so a crash mid-write can't destroy the file
-    // — Dir.createFileAtomic exists for exactly this.
-    try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = text.items,
-    });
-    self.modified = false;
-    return text.items.len;
 }
 
 test "deleteRange within a line" {

@@ -1,4 +1,4 @@
-//! The editor: a modal state machine.
+//! The editor: modal state machine, selection, drawing.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -55,21 +55,21 @@ pub const Selection = struct {
 alloc: std.mem.Allocator,
 io: std.Io,
 buffer: Buffer,
-/// First buffer row visible on screen (vertical scroll offset).
-top: usize = 0,
-/// First buffer column visible in the text area (horizontal scroll offset).
-left: usize = 0,
 mode: Mode = .normal,
 sel: Selection = .{},
 /// The column we *want* to be in when moving vertically through short lines.
 goal_col: usize = 0,
+/// First buffer row visible on screen (vertical scroll offset).
+top: usize = 0,
+/// First buffer column visible in the text area (horizontal scroll offset).
+left: usize = 0,
 should_quit: bool = false,
 /// One-line message shown at the bottom of the screen.
 status: std.ArrayList(u8) = .empty,
-/// The yank register used by `y` and `p`.
-register: std.ArrayList(u8) = .empty,
 /// Contents of the `:` command line while in command mode.
 cmd: std.ArrayList(u8) = .empty,
+/// The yank register used by `y` and `p`.
+register: std.ArrayList(u8) = .empty,
 
 pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
     return .{
@@ -82,8 +82,8 @@ pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
 pub fn deinit(self: *Editor) void {
     self.buffer.deinit();
     self.status.deinit(self.alloc);
-    self.register.deinit(self.alloc);
     self.cmd.deinit(self.alloc);
+    self.register.deinit(self.alloc);
     self.* = undefined;
 }
 
@@ -105,9 +105,9 @@ pub fn setStatus(self: *Editor, comptime fmt: []const u8, args: anytype) !void {
     try self.status.print(self.alloc, fmt, args);
 }
 
-// ------------------------------------------------------------------------------------
-//  Key handling
-// ------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Key handling
+// ---------------------------------------------------------------------------
 
 pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
     switch (self.mode) {
@@ -119,6 +119,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
 }
 
 fn normalKey(self: *Editor, key: vaxis.Key) !void {
+    // Movement: plain motions collapse the selection to the cursor.
     if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
         self.moveTo(self.posLeft(self.sel.head), false);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
@@ -132,8 +133,8 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('u', .{ .ctrl = true })) {
         self.halfPage(-1);
     }
-    // Word motions: these *extend* from where the cursor was, forming
-    // a selection over the text they moved across.
+    // Word motions: these *extend* from where the cursor was, forming a
+    // selection over the text they moved across.
     else if (key.matches('w', .{})) {
         self.wordForward();
     } else if (key.matches('e', .{})) {
@@ -144,6 +145,10 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Selections
     else if (key.matches('x', .{})) {
         self.selectLine();
+    } else if (key.matches(';', .{})) {
+        self.sel.collapse();
+    } else if (key.matches(';', .{ .alt = true })) {
+        std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
     }
     // Changes
     else if (key.matches('d', .{})) {
@@ -151,9 +156,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('c', .{})) {
         try self.deleteSelection(true);
         self.enterInsert();
-    }
-    // Yanking/Pasting
-    else if (key.matches('y', .{})) {
+    } else if (key.matches('y', .{})) {
         try self.yank();
     } else if (key.matches('p', .{})) {
         try self.paste(.after);
@@ -172,6 +175,9 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('I', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
         self.enterInsert();
+    } else if (key.matches('A', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
+        self.enterInsert();
     } else if (key.matches('o', .{})) {
         const row = self.sel.head.row;
         try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
@@ -182,25 +188,36 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         try self.buffer.splitLine(.{ .row = row, .col = 0 });
         self.moveTo(.{ .row = row, .col = 0 }, false);
         self.enterInsert();
-    } else if (key.matches('c', .{ .ctrl = true })) {
-        self.should_quit = true;
-    } else if (key.matches('g', .{})) {
+    }
+    // Minor modes
+    else if (key.matches('g', .{})) {
         self.mode = .goto;
     } else if (key.matches(':', .{})) {
         self.mode = .command;
         self.cmd.clearRetainingCapacity();
-    } else if (key.matches(';', .{})) {
+    }
+    // Misc
+    else if (key.matches(vaxis.Key.escape, .{})) {
         self.sel.collapse();
-    } else if (key.matches(';', .{ .alt = true })) {
-        std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
-    } else if (key.matches(vaxis.Key.escape, .{})) {
-        self.sel.collapse();
+    } else if (key.matches('c', .{ .ctrl = true })) {
+        self.should_quit = true;
     }
 }
 
-fn enterInsert(self: *Editor) void {
-    self.mode = .insert;
-    self.sel.collapse();
+fn gotoKey(self: *Editor, key: vaxis.Key) !void {
+    self.mode = .normal;
+    if (key.matches('g', .{})) {
+        self.moveTo(.{ .row = 0, .col = 0 }, false);
+    } else if (key.matches('e', .{})) {
+        const row = self.buffer.lineCount() - 1;
+        self.moveTo(.{ .row = row, .col = self.buffer.lineLen(row) }, false);
+    } else if (key.matches('h', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, false);
+    } else if (key.matches('l', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
+    } else if (key.matches('s', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
+    }
 }
 
 fn insertKey(self: *Editor, key: vaxis.Key) !void {
@@ -233,30 +250,6 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
 fn insertBytes(self: *Editor, text: []const u8) !void {
     try self.buffer.insertSlice(self.sel.head, text);
     self.moveTo(.{ .row = self.sel.head.row, .col = self.sel.head.col + text.len }, false);
-}
-
-fn gotoKey(self: *Editor, key: vaxis.Key) !void {
-    self.mode = .normal;
-    if (key.matches('g', .{})) {
-        self.moveTo(.{ .row = 0, .col = 0 }, false);
-    } else if (key.matches('e', .{})) {
-        const row = self.buffer.lineCount() - 1;
-        self.moveTo(.{ .row = row, .col = self.buffer.lineLen(row) }, false);
-    } else if (key.matches('h', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, false);
-    } else if (key.matches('l', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
-    } else if (key.matches('s', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
-    }
-}
-
-fn firstNonBlank(self: *Editor, row: usize) usize {
-    const l = self.buffer.line(row);
-    for (l, 0..) |ch, i| {
-        if (ch != ' ') return i;
-    }
-    return 0;
 }
 
 fn commandKey(self: *Editor, key: vaxis.Key) !void {
@@ -298,16 +291,224 @@ fn runCommand(self: *Editor) !void {
             },
             else => return err,
         };
-        try self.setStatus("\"{s}\" {d} bytes written ", .{ self.buffer.path.?, written });
+        try self.setStatus("\"{s}\" {d} bytes written", .{ self.buffer.path.?, written });
         if (std.mem.eql(u8, name, "wq")) self.should_quit = true;
     } else {
         try self.setStatus("unknown command: {s}", .{name});
     }
 }
 
-// ------------------------------------------------------------------------------------
-//  Drawing
-// ------------------------------------------------------------------------------------
+fn enterInsert(self: *Editor) void {
+    self.mode = .insert;
+    self.sel.collapse();
+}
+
+// ---------------------------------------------------------------------------
+// Movement
+// ---------------------------------------------------------------------------
+
+/// Move the cursor (the selection head) to `pos`. When `extend` is false
+/// the anchor follows, collapsing the selection.
+fn moveTo(self: *Editor, pos: Pos, extend: bool) void {
+    self.sel.head = self.buffer.clamp(pos);
+    if (!extend) self.sel.anchor = self.sel.head;
+    self.goal_col = self.sel.head.col;
+}
+
+fn posLeft(self: *Editor, pos: Pos) Pos {
+    _ = self;
+    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    return pos;
+}
+
+fn posRight(self: *Editor, pos: Pos) Pos {
+    if (pos.col < self.buffer.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    return pos;
+}
+
+fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
+    const head = self.sel.head;
+    const row_i: isize = @as(isize, @intCast(head.row)) + delta;
+    const last: isize = @intCast(self.buffer.lineCount() - 1);
+    const row: usize = @intCast(std.math.clamp(row_i, 0, last));
+    const goal = self.goal_col;
+    self.moveTo(.{ .row = row, .col = goal }, extend);
+    // moveTo clamps the column; remember the column we aimed for.
+    self.goal_col = goal;
+}
+
+fn halfPage(self: *Editor, sign: isize) void {
+    // Roughly half a screen; the exact height lives in draw(), a plain
+    // number keeps the key handler independent of the terminal size.
+    const jump: isize = 15;
+    self.moveVertical(sign * jump, false);
+}
+
+fn firstNonBlank(self: *Editor, row: usize) usize {
+    const l = self.buffer.line(row);
+    for (l, 0..) |ch, i| {
+        if (ch != ' ') return i;
+    }
+    return 0;
+}
+
+const CharClass = enum { space, word, punct };
+
+fn classify(ch: u8) CharClass {
+    if (ch == ' ') return .space;
+    if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
+    return .punct;
+}
+
+/// The class of the character at `pos`, treating the implicit newline as
+/// whitespace.
+fn classAt(self: *Editor, pos: Pos) CharClass {
+    const l = self.buffer.line(pos.row);
+    if (pos.col >= l.len) return .space;
+    return classify(l[pos.col]);
+}
+
+fn posForward(self: *Editor, pos: Pos) ?Pos {
+    if (pos.col < self.buffer.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    if (pos.row + 1 < self.buffer.lineCount()) {
+        return .{ .row = pos.row + 1, .col = 0 };
+    }
+    return null;
+}
+
+fn posBackward(self: *Editor, pos: Pos) ?Pos {
+    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    if (pos.row > 0) {
+        return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
+    }
+    return null;
+}
+
+/// `w`: select from the cursor through the rest of the current word and
+/// any whitespace after it, stopping just before the next word starts.
+fn wordForward(self: *Editor) void {
+    var head = self.sel.head;
+    const anchor = head;
+    // Step off the current position first.
+    head = self.posForward(head) orelse return;
+    // If we landed on whitespace, skip to the next word...
+    while (self.classAt(head) == .space) {
+        head = self.posForward(head) orelse break;
+    }
+    // ...ride that word to its last character...
+    const class = self.classAt(head);
+    if (class != .space) {
+        while (true) {
+            const next = self.posForward(head) orelse break;
+            if (self.classAt(next) != class) break;
+            head = next;
+        }
+    }
+    // ...and take the whitespace after it, stopping short of the next word.
+    while (true) {
+        const next = self.posForward(head) orelse break;
+        if (self.classAt(next) != .space) break;
+        head = next;
+    }
+    self.sel = .{ .anchor = anchor, .head = head };
+    self.goal_col = head.col;
+}
+
+/// `e`: select from the cursor to the end of the current/next word.
+fn wordEnd(self: *Editor) void {
+    var head = self.sel.head;
+    const anchor = head;
+    head = self.posForward(head) orelse return;
+    while (self.classAt(head) == .space) {
+        head = self.posForward(head) orelse return;
+    }
+    const class = self.classAt(head);
+    while (true) {
+        const next = self.posForward(head) orelse break;
+        if (self.classAt(next) != class) break;
+        head = next;
+    }
+    self.sel = .{ .anchor = anchor, .head = head };
+    self.goal_col = head.col;
+}
+
+/// `b`: select from the cursor back to the start of the current/previous word.
+fn wordBackward(self: *Editor) void {
+    var head = self.sel.head;
+    const anchor = head;
+    head = self.posBackward(head) orelse return;
+    while (self.classAt(head) == .space) {
+        head = self.posBackward(head) orelse return;
+    }
+    const class = self.classAt(head);
+    while (true) {
+        const prev = self.posBackward(head) orelse break;
+        if (self.classAt(prev) != class) break;
+        head = prev;
+    }
+    self.sel = .{ .anchor = anchor, .head = head };
+    self.goal_col = head.col;
+}
+
+/// `x`: select the whole current line; press again to extend downwards.
+fn selectLine(self: *Editor) void {
+    const lo = self.sel.min();
+    var hi = self.sel.max();
+    const full_line = self.sel.anchor.col == 0 and
+        lo.row == self.sel.anchor.row and
+        hi.col >= self.buffer.lineLen(hi.row);
+    if (full_line and hi.row + 1 < self.buffer.lineCount()) {
+        hi.row += 1;
+    }
+    self.sel.anchor = .{ .row = lo.row, .col = 0 };
+    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
+    self.goal_col = self.sel.head.col;
+}
+
+// ---------------------------------------------------------------------------
+// Changes
+// ---------------------------------------------------------------------------
+
+fn deleteSelection(self: *Editor, yank_first: bool) !void {
+    if (yank_first) try self.yankQuiet();
+    const start = self.sel.min();
+    try self.buffer.deleteRange(start, self.sel.max());
+    self.moveTo(start, false);
+}
+
+fn yankQuiet(self: *Editor) !void {
+    const text = try self.buffer.copyRange(self.sel.min(), self.sel.max(), self.alloc);
+    defer self.alloc.free(text);
+    self.register.clearRetainingCapacity();
+    try self.register.appendSlice(self.alloc, text);
+}
+
+fn yank(self: *Editor) !void {
+    try self.yankQuiet();
+    try self.setStatus("yanked {d} bytes", .{self.register.items.len});
+}
+
+fn paste(self: *Editor, where: enum { before, after }) !void {
+    if (self.register.items.len == 0) return;
+    const target = switch (where) {
+        .before => self.sel.min(),
+        .after => self.posForwardOrEnd(self.sel.max()),
+    };
+    _ = try self.buffer.insertText(target, self.register.items);
+    self.moveTo(target, false);
+}
+
+fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
+    return self.posForward(pos) orelse pos;
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
 
 const selection_style: vaxis.Style = .{ .reverse = true };
 
@@ -435,18 +636,6 @@ fn drawMessageLine(self: *Editor, win: vaxis.Window) void {
     }
 }
 
-/// A stable slice for every ASCII character, so cells can point at it.
-const ascii_table: [128]u8 = blk: {
-    var table: [128]u8 = undefined;
-    for (&table, 0..) |*ch, i| ch.* = i;
-    break :blk table;
-};
-
-fn charGrapheme(ch: u8) []const u8 {
-    if (ch < 128) return ascii_table[ch .. ch + 1];
-    return "?";
-}
-
 fn writeText(win: vaxis.Window, x_start: u16, y: u16, text: []const u8, style: vaxis.Style) void {
     var x = x_start;
     for (text) |ch| {
@@ -459,214 +648,33 @@ fn writeText(win: vaxis.Window, x_start: u16, y: u16, text: []const u8, style: v
     }
 }
 
+/// vaxis cells hold a *grapheme* (a string), not a byte. Cells don't own
+/// their graphemes, so we index into a static table of all 128 ASCII
+/// characters to get a stable one-byte slice.
+const ascii_table: [128]u8 = blk: {
+    var table: [128]u8 = undefined;
+    for (&table, 0..) |*ch, i| ch.* = i;
+    break :blk table;
+};
+
+fn charGrapheme(ch: u8) []const u8 {
+    if (ch < 128) return ascii_table[ch .. ch + 1];
+    return "?";
+}
+
+fn scrollToCursor(self: *Editor, text_width: usize, text_height: usize) void {
+    const head = self.sel.head;
+    if (head.row < self.top) self.top = head.row;
+    if (head.row >= self.top + text_height) self.top = head.row - text_height + 1;
+    if (head.col < self.left) self.left = head.col;
+    if (head.col >= self.left + text_width) self.left = head.col - text_width + 1;
+}
+
 fn numDigits(n: usize) usize {
     var digits: usize = 1;
     var value = n;
     while (value >= 10) : (value /= 10) digits += 1;
     return digits;
-}
-
-fn scrollToCursor(self: *Editor, text_width: usize, text_height: usize) void {
-    const cur = self.sel.head;
-    if (cur.row < self.top) self.top = cur.row;
-    if (cur.row >= self.top + text_height) self.top = cur.row - text_height + 1;
-    if (cur.col < self.left) self.left = cur.col;
-    if (cur.col >= self.left + text_width) self.left = cur.col - text_width + 1;
-}
-
-const CharClass = enum { space, word, punct };
-
-fn classify(ch: u8) CharClass {
-    if (ch == ' ') return .space;
-    if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
-    return .punct;
-}
-
-/// The class of the character at `pos`, treating the implicit newline
-/// as whitespace.
-fn classAt(self: *Editor, pos: Pos) CharClass {
-    const l = self.buffer.line(pos.row);
-    if (pos.col >= l.len) return .space;
-    return classify(l[pos.col]);
-}
-
-// ------------------------------------------------------------------------------------
-//  Movement
-// ------------------------------------------------------------------------------------
-
-/// Move the cursor (the selection head) to `pos`. When `extend` is false
-/// the anchor follows, collapsing the selection.
-fn moveTo(self: *Editor, pos: Pos, extend: bool) void {
-    self.sel.head = self.buffer.clamp(pos);
-    if (!extend) self.sel.anchor = self.sel.head;
-    self.goal_col = self.sel.head.col;
-}
-
-fn posLeft(self: *Editor, pos: Pos) Pos {
-    _ = self;
-    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
-    return pos;
-}
-
-fn posRight(self: *Editor, pos: Pos) Pos {
-    if (pos.col < self.buffer.lineLen(pos.row)) {
-        return .{ .row = pos.row, .col = pos.col + 1 };
-    }
-    return pos;
-}
-
-fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
-    const head = self.sel.head;
-    const row_i: isize = @as(isize, @intCast(head.row)) + delta;
-    const last: isize = @intCast(self.buffer.lineCount() - 1);
-    const row: usize = @intCast(std.math.clamp(row_i, 0, last));
-    const goal = self.goal_col;
-    self.moveTo(.{ .row = row, .col = goal }, extend);
-    // moveTo clamps the column; remember the column we aimed for.
-    self.goal_col = goal;
-}
-
-fn halfPage(self: *Editor, sign: isize) void {
-    const jump: isize = 15;
-    self.moveVertical(sign * jump, false);
-}
-
-/// `x`: select the whole current line; press again to extend downwards.
-fn selectLine(self: *Editor) void {
-    const lo = self.sel.min();
-    var hi = self.sel.max();
-    const full_line = self.sel.anchor.col == 0 and
-        lo.row == self.sel.anchor.row and
-        hi.col >= self.buffer.lineLen(hi.row);
-    if (full_line and hi.row + 1 < self.buffer.lineCount()) {
-        hi.row += 1;
-    }
-    self.sel.anchor = .{ .row = lo.row, .col = 0 };
-    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
-    self.goal_col = self.sel.head.col;
-}
-
-fn posForward(self: *Editor, pos: Pos) ?Pos {
-    if (pos.col < self.buffer.lineLen(pos.row)) {
-        return .{ .row = pos.row, .col = pos.col + 1 };
-    }
-    if (pos.row + 1 < self.buffer.lineCount()) {
-        return .{ .row = pos.row + 1, .col = 0 };
-    }
-    return null;
-}
-
-fn posBackward(self: *Editor, pos: Pos) ?Pos {
-    if (pos.col > 0) {
-        return .{ .row = pos.row, .col = pos.col - 1 };
-    }
-    if (pos.row > 0) {
-        return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
-    }
-    return null;
-}
-
-/// `w`: select from the cursor through the rest of the current word and
-/// any whitespace after it, stopping just before the next word starts.
-fn wordForward(self: *Editor) void {
-    var head = self.sel.head;
-    const anchor = head;
-    // Step off the current position first.
-    head = self.posForward(head) orelse return;
-    // If we landed on whitespace, skip to the next word...
-    while (self.classAt(head) == .space) {
-        head = self.posForward(head) orelse break;
-    }
-    // ...ride that word to its last character...
-    const class = self.classAt(head);
-    if (class != .space) {
-        while (true) {
-            const next = self.posForward(head) orelse break;
-            if (self.classAt(next) != class) break;
-            head = next;
-        }
-    }
-    // ...and take the whitespace after it, stopping short of the next word.
-    while (true) {
-        const next = self.posForward(head) orelse break;
-        if (self.classAt(next) != .space) break;
-        head = next;
-    }
-    self.sel = .{ .anchor = anchor, .head = head };
-    self.goal_col = head.col;
-}
-
-/// `e`: select from the cursor to the end of the current/next word.
-fn wordEnd(self: *Editor) void {
-    var head = self.sel.head;
-    const anchor = head;
-    head = self.posForward(head) orelse return;
-    while (self.classAt(head) == .space) {
-        head = self.posForward(head) orelse return;
-    }
-    const class = self.classAt(head);
-    while (true) {
-        const next = self.posForward(head) orelse break;
-        if (self.classAt(next) != class) break;
-        head = next;
-    }
-    self.sel = .{ .anchor = anchor, .head = head };
-    self.goal_col = head.col;
-}
-
-/// `b`: select from the cursor back to the start of the current/previous word.
-fn wordBackward(self: *Editor) void {
-    var head = self.sel.head;
-    const anchor = head;
-    head = self.posBackward(head) orelse return;
-    while (self.classAt(head) == .space) {
-        head = self.posBackward(head) orelse return;
-    }
-    const class = self.classAt(head);
-    while (true) {
-        const prev = self.posBackward(head) orelse break;
-        if (self.classAt(prev) != class) break;
-        head = prev;
-    }
-    self.sel = .{ .anchor = anchor, .head = head };
-    self.goal_col = head.col;
-}
-
-// ------------------------------------------------------------------------------------
-//  Changes
-// ------------------------------------------------------------------------------------
-
-fn deleteSelection(self: *Editor, yank_first: bool) !void {
-    if (yank_first) try self.yankQuiet();
-    const start = self.sel.min();
-    try self.buffer.deleteRange(start, self.sel.max());
-    self.moveTo(start, false);
-}
-
-fn yankQuiet(self: *Editor) !void {
-    const text = try self.buffer.copyRange(self.sel.min(), self.sel.max(), self.alloc);
-    defer self.alloc.free(text);
-    self.register.clearRetainingCapacity();
-    try self.register.appendSlice(self.alloc, text);
-}
-
-fn yank(self: *Editor) !void {
-    try self.yankQuiet();
-    try self.setStatus("yanked {d} bytes", .{self.register.items.len});
-}
-
-fn paste(self: *Editor, where: enum { before, after }) !void {
-    if (self.register.items.len == 0) return;
-    const target = switch (where) {
-        .before => self.sel.min(),
-        .after => self.posForwardOrEnd(self.sel.max()),
-    };
-    _ = try self.buffer.insertText(target, self.register.items);
-    self.moveTo(target, false);
-}
-
-fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
-    return self.posForward(pos) orelse pos;
 }
 
 test {
