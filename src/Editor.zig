@@ -216,14 +216,43 @@ fn gotoKey(self: *Editor, key: vaxis.Key) !void {
     if (key.matches('g', .{})) {
         self.moveTo(.{ .row = 0, .col = 0 }, false);
     } else if (key.matches('e', .{})) {
-        const row = self.buffer.lineCount() - 1;
-        self.moveTo(.{ .row = row, .col = self.buffer.lineLen(row) }, false);
+        const row = self.buffer.fileLineCount() - 1;
+        self.moveTo(.{ .row = row, .col = 0 }, false);
     } else if (key.matches('h', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, false);
     } else if (key.matches('l', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
     } else if (key.matches('s', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
+    }
+}
+
+test "ge handles empty last lines and nonempty last lines" {
+    const cases = [_]struct { text: []const u8, expected: Pos }{
+        .{ .text = "", .expected = .{} },
+        .{ .text = "}\n", .expected = .{} },
+        .{ .text = "}\n\n", .expected = .{ .row = 1 } },
+        .{ .text = "alpha", .expected = .{} },
+        .{ .text = "alpha\nbeta", .expected = .{ .row = 1 } },
+        .{ .text = "alpha\nbeta\n", .expected = .{ .row = 1 } },
+    };
+    for (cases) |case| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, case.text);
+        editor.buffer.modified = false;
+        const line_count = editor.buffer.lineCount();
+        try editor.handleKey(.{ .codepoint = 'g' });
+        try editor.handleKey(.{ .codepoint = 'e' });
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqualDeep(case.expected, editor.sel.head);
+        try std.testing.expectEqualDeep(case.expected, editor.sel.anchor);
+        try std.testing.expect(!editor.buffer.modified);
+        try std.testing.expectEqual(line_count, editor.buffer.lineCount());
     }
 }
 
@@ -510,8 +539,8 @@ fn moveTo(self: *Editor, pos: Pos, extend: bool) void {
 }
 
 fn posLeft(self: *Editor, pos: Pos) Pos {
-    _ = self;
     if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    if (pos.row > 0) return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
     return pos;
 }
 
@@ -519,7 +548,32 @@ fn posRight(self: *Editor, pos: Pos) Pos {
     if (pos.col < self.buffer.lineLen(pos.row)) {
         return .{ .row = pos.row, .col = pos.col + 1 };
     }
+    if (pos.row + 1 < self.buffer.lineCount()) {
+        return .{ .row = pos.row + 1, .col = 0 };
+    }
     return pos;
+}
+
+test "right motion reaches trailing empty line and stops at EOF" {
+    for ([_][]const u8{ "}", "}\n", "" }) |text| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+        };
+        defer editor.deinit();
+        const end = try editor.buffer.insertText(.{}, text);
+        if (text.len > 0) {
+            try editor.handleKey(.{ .codepoint = 'l' });
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+            if (std.mem.endsWith(u8, text, "\n")) {
+                try editor.handleKey(.{ .codepoint = 'l' });
+                try std.testing.expectEqualDeep(Pos{ .row = 1 }, editor.sel.head);
+            }
+        }
+        for (0..3) |_| try editor.handleKey(.{ .codepoint = 'l' });
+        try std.testing.expectEqualDeep(end, editor.sel.head);
+    }
 }
 
 fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
@@ -795,7 +849,7 @@ pub fn draw(self: *Editor, win: vaxis.Window) void {
     const text_height: usize = win.height - 2;
 
     // Gutter: line numbers, right aligned, plus one space of padding.
-    const digits = numDigits(self.buffer.lineCount());
+    const digits = numDigits(self.buffer.fileLineCount());
     const gutter: usize = digits + 2;
     const text_width: usize = win.width - gutter;
 
@@ -830,8 +884,9 @@ pub fn draw(self: *Editor, win: vaxis.Window) void {
 fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize, digits: usize) void {
     // Line number.
     var num_buf: [32]u8 = undefined;
-    const num = std.fmt.bufPrint(&num_buf, "{d}", .{row + 1}) catch unreachable;
-    const num_style: vaxis.Style = if (row == self.sel.head.row)
+    const ghost = row >= self.buffer.fileLineCount();
+    const num = if (ghost) "~" else std.fmt.bufPrint(&num_buf, "{d}", .{row + 1}) catch unreachable;
+    const num_style: vaxis.Style = if (!ghost and row == self.sel.head.row)
         .{ .fg = .{ .index = 15 } }
     else
         .{ .fg = .{ .index = 8 }, .dim = true };

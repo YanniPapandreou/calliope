@@ -57,6 +57,12 @@ pub fn lineCount(self: *const Buffer) usize {
     return self.lines.items.len;
 }
 
+/// Number of file lines, excluding the empty EOF position after a final newline.
+pub fn fileLineCount(self: *const Buffer) usize {
+    const count = self.lineCount();
+    return if (count > 1 and self.lineLen(count - 1) == 0) count - 1 else count;
+}
+
 /// The bytes of one line, without its trailing newline.
 pub fn line(self: *const Buffer, row: usize) []const u8 {
     return self.lines.items[row].items;
@@ -82,6 +88,8 @@ pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
     self.lines.clearRetainingCapacity();
 
     var it = std.mem.splitScalar(u8, text, '\n');
+    // splitScalar yields a trailing empty entry for a final newline;
+    // that conveniently models "the file ends with a newline".
     while (it.next()) |raw| {
         const trimmed = std.mem.trimEnd(u8, raw, "\r");
         var l: Line = .empty;
@@ -97,12 +105,6 @@ pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
         }
         try self.lines.append(self.alloc, l);
     }
-    // splitScalar yields a trailing empty entry for a final newline;
-    // that conveniently models "the file ends with a newline".
-    if (self.lines.items.len > 1 and self.lastLineLen() == 0) {
-        var last = self.lines.pop().?;
-        last.deinit(self.alloc);
-    }
     if (self.lines.items.len == 0) {
         try self.lines.append(self.alloc, .empty);
     }
@@ -112,19 +114,15 @@ pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
     self.modified = false;
 }
 
-fn lastLineLen(self: *const Buffer) usize {
-    return self.lines.items[self.lines.items.len - 1].items.len;
-}
-
 /// Write the buffer to `self.path`. Returns the number of bytes written.
 pub fn save(self: *Buffer, io: std.Io) !usize {
     const path = self.path orelse return error.NoFileName;
 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(self.alloc);
-    for (self.lines.items) |l| {
+    for (self.lines.items, 0..) |l, row| {
+        if (row > 0) try text.append(self.alloc, '\n');
         try text.appendSlice(self.alloc, l.items);
-        try text.append(self.alloc, '\n');
     }
 
     try std.Io.Dir.cwd().writeFile(io, .{
@@ -261,6 +259,30 @@ test "deleteRange within a line" {
     _ = try buf.insertText(.{}, "hello world");
     try buf.deleteRange(.{ .col = 5 }, .{ .col = 10 });
     try std.testing.expectEqualStrings("hello", buf.line(0));
+}
+
+test "loading and saving preserves trailing newline positions and file contents" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ path, "sample" });
+    defer std.testing.allocator.free(file_path);
+
+    for ([_][]const u8{ "}", "}\n", "}\n\n", "" }) |original| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample", .data = original });
+        var buf = try Buffer.init(std.testing.allocator);
+        defer buf.deinit();
+        try buf.loadFile(std.testing.io, file_path);
+        try std.testing.expectEqual(1 + std.mem.count(u8, original, "\n"), buf.lineCount());
+        if (std.mem.endsWith(u8, original, "\n")) {
+            try std.testing.expectEqualStrings("", buf.line(buf.lineCount() - 1));
+        }
+        try std.testing.expectEqual(original.len, try buf.save(std.testing.io));
+        const saved = try tmp.dir.readFileAlloc(std.testing.io, "sample", std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(saved);
+        try std.testing.expectEqualStrings(original, saved);
+    }
 }
 
 test "deleting the newline joins lines" {
