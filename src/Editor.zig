@@ -13,6 +13,7 @@ pub const Mode = enum {
     insert,
     select,
     goto, // minor mode entered by pressing `g` in normal mode
+    goto_extend, // minor mode entered by pressing `g` in select mode
     command, // entered with `:`
 
     pub fn label(self: Mode) []const u8 {
@@ -20,7 +21,9 @@ pub const Mode = enum {
             .normal => "NOR",
             .insert => "INS",
             .select => "SEL",
-            .goto => "NOR",
+            // TODO: should goto and goto_extend be both displayed as NOR?
+            .goto => "GOTO",
+            .goto_extend => "GOTO_EXT",
             .command => "CMD",
         };
     }
@@ -116,7 +119,8 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
         .normal => try self.normalKey(key),
         .insert => try self.insertKey(key),
         .select => try self.selectKey(key),
-        .goto => try self.gotoKey(key),
+        .goto => try self.gotoKey(key, false),
+        .goto_extend => try self.gotoKey(key, true),
         .command => try self.commandKey(key),
     }
 }
@@ -211,19 +215,23 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
-fn gotoKey(self: *Editor, key: vaxis.Key) !void {
-    self.mode = .normal;
+fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
+    if (!extend) {
+        self.mode = .normal;
+    } else {
+        self.mode = .select;
+    }
     if (key.matches('g', .{})) {
-        self.moveTo(.{ .row = 0, .col = 0 }, false);
+        self.moveTo(.{ .row = 0, .col = 0 }, extend);
     } else if (key.matches('e', .{})) {
         const row = self.buffer.fileLineCount() - 1;
-        self.moveTo(.{ .row = row, .col = 0 }, false);
+        self.moveTo(.{ .row = row, .col = 0 }, extend);
     } else if (key.matches('h', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, false);
+        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, extend);
     } else if (key.matches('l', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, extend);
     } else if (key.matches('s', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, extend);
     }
 }
 
@@ -445,7 +453,16 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
     // Minor modes
     else if (key.matches('g', .{})) {
-        self.mode = .goto;
+        self.mode = .goto_extend;
+    } else if (key.matches(':', .{})) {
+        self.mode = .command;
+        self.cmd.clearRetainingCapacity();
+    }
+    // Misc
+    else if (key.matches(vaxis.Key.escape, .{})) {
+        self.sel.collapse();
+    } else if (key.matches('c', .{ .ctrl = true })) {
+        self.should_quit = true;
     }
 }
 
