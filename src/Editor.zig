@@ -14,7 +14,8 @@ pub const Mode = enum {
     select,
     goto, // minor mode entered by pressing `g` in normal mode
     goto_extend, // minor mode entered by pressing `g` in select mode
-    command, // entered with `:`
+    command, // entered with `:` in normal mode
+    command_extend, // entered with `:` in select mode
 
     pub fn label(self: Mode) []const u8 {
         return switch (self) {
@@ -25,6 +26,7 @@ pub const Mode = enum {
             .goto => "GOTO",
             .goto_extend => "GOTO_EXT",
             .command => "CMD",
+            .command_extend => "CMD",
         };
     }
 };
@@ -121,7 +123,8 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
         .select => try self.selectKey(key),
         .goto => try self.gotoKey(key, false),
         .goto_extend => try self.gotoKey(key, true),
-        .command => try self.commandKey(key),
+        .command => try self.commandKey(key, false),
+        .command_extend => try self.commandKey(key, true),
     }
 }
 
@@ -455,7 +458,7 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     else if (key.matches('g', .{})) {
         self.mode = .goto_extend;
     } else if (key.matches(':', .{})) {
-        self.mode = .command;
+        self.mode = .command_extend;
         self.cmd.clearRetainingCapacity();
     }
     // Misc
@@ -466,12 +469,11 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
-fn commandKey(self: *Editor, key: vaxis.Key) !void {
+fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
         self.mode = .normal;
     } else if (key.matches(vaxis.Key.enter, .{})) {
-        self.mode = .normal;
-        try self.runCommand();
+        try self.runCommand(extend);
     } else if (key.matches(vaxis.Key.backspace, .{})) {
         if (self.cmd.items.len == 0) {
             self.mode = .normal;
@@ -483,7 +485,7 @@ fn commandKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
-fn runCommand(self: *Editor) !void {
+fn runCommand(self: *Editor, extend: bool) !void {
     var it = std.mem.tokenizeScalar(u8, self.cmd.items, ' ');
     const name = it.next() orelse return;
     const arg = it.next();
@@ -508,7 +510,23 @@ fn runCommand(self: *Editor) !void {
         try self.setStatus("\"{s}\" {d} bytes written", .{ self.buffer.path.?, written });
         if (std.mem.eql(u8, name, "wq")) self.should_quit = true;
     } else {
-        try self.setStatus("unknown command: {s}", .{name});
+        // check if command is an integer
+        const line_num = std.fmt.parseInt(usize, name, 10) catch {
+            try self.setStatus("unknown command: {s}", .{name});
+            return;
+        };
+        const goto_line = if (line_num < self.buffer.lineCount())
+            line_num - 1
+        else if (line_num == self.buffer.lineCount())
+            self.buffer.lineCount() - 2
+        else
+            self.buffer.lineCount() - 2;
+        self.moveTo(.{ .row = goto_line, .col = 0 }, extend);
+        if (self.mode == .command_extend) {
+            self.mode = .select;
+        } else {
+            self.mode = .normal;
+        }
     }
 }
 
@@ -883,7 +901,7 @@ pub fn draw(self: *Editor, win: vaxis.Window) void {
     self.drawMessageLine(win);
 
     // Place the terminal cursor on the selection head.
-    if (self.mode == .command) {
+    if (self.mode == .command or self.mode == .command_extend) {
         win.showCursor(@intCast(@min(self.cmd.items.len + 1, win.width - 1)), win.height - 1);
         win.setCursorShape(.beam);
     } else {
@@ -975,7 +993,7 @@ fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
 
 fn drawMessageLine(self: *Editor, win: vaxis.Window) void {
     const y: u16 = win.height - 1;
-    if (self.mode == .command) {
+    if (self.mode == .command or self.mode == .command_extend) {
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, ":{s}", .{self.cmd.items}) catch return;
         writeText(win, 0, y, text, .{});
