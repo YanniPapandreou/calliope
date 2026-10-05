@@ -139,11 +139,11 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Word motions: these *extend* from where the cursor was, forming a
     // selection over the text they moved across.
     else if (key.matches('w', .{})) {
-        self.wordForward();
+        self.wordForward(false);
     } else if (key.matches('e', .{})) {
-        self.wordEnd();
+        self.wordEnd(false);
     } else if (key.matches('b', .{})) {
-        self.wordBackward();
+        self.wordBackward(false);
     }
     // Selections
     else if (key.matches('x', .{})) {
@@ -277,6 +277,39 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('u', .{ .ctrl = true })) {
         self.halfPage(-1, true);
     }
+    // word motions which extend selections
+    else if (key.matches('w', .{})) {
+        self.wordForward(true);
+    } else if (key.matches('e', .{})) {
+        self.wordEnd(true);
+    } else if (key.matches('b', .{})) {
+        self.wordBackward(true);
+    }
+    // selections
+    else if (key.matches('x', .{})) {
+        self.selectLine();
+    } else if (key.matches(';', .{})) {
+        self.sel.collapse();
+    } else if (key.matches(';', .{ .alt = true })) {
+        std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+    }
+    // changes
+    else if (key.matches('d', .{})) {
+        try self.deleteSelection(true);
+        self.enterNormal();
+    } else if (key.matches('c', .{})) {
+        try self.deleteSelection(true);
+        self.enterInsert();
+    } else if (key.matches('y', .{})) {
+        try self.yank();
+        self.mode = .normal;
+    } else if (key.matches('p', .{})) {
+        try self.paste(.after);
+        self.mode = .normal;
+    } else if (key.matches('P', .{})) {
+        try self.paste(.before);
+        self.mode = .normal;
+    }
 }
 
 fn commandKey(self: *Editor, key: vaxis.Key) !void {
@@ -323,6 +356,11 @@ fn runCommand(self: *Editor) !void {
     } else {
         try self.setStatus("unknown command: {s}", .{name});
     }
+}
+
+fn enterNormal(self: *Editor) void {
+    self.mode = .normal;
+    self.sel.collapse();
 }
 
 fn enterInsert(self: *Editor) void {
@@ -424,19 +462,19 @@ fn posBackward(self: *Editor, pos: Pos) ?Pos {
 }
 
 /// `w`: select to the next word start, stopping at newline boundaries.
-fn wordForward(self: *Editor) void {
+fn wordForward(self: *Editor, extend: bool) void {
     var previous = self.sel.head;
     var next = self.posForward(previous) orelse return;
-    var anchor = previous;
+    var anchor = if (extend) self.sel.anchor else previous;
 
     // Helix skips initial newlines and starts a fresh selection on the
     // following line. Indentation is a separate step before its first word.
     while (next.col == self.buffer.lineLen(next.row)) {
         previous = next;
         next = self.posForward(next) orelse return;
-        anchor = next;
+        if (!extend) anchor = next;
     }
-    if (previous.col == self.buffer.lineLen(previous.row)) anchor = next;
+    if (previous.col == self.buffer.lineLen(previous.row) and !extend) anchor = next;
 
     const start = next;
     while (true) {
@@ -444,7 +482,7 @@ fn wordForward(self: *Editor) void {
             (next.col == self.buffer.lineLen(next.row) or self.classAt(next) != .space);
         if (boundary) {
             if (Pos.eql(next, start)) {
-                anchor = next;
+                if (!extend) anchor = next;
             } else {
                 break;
             }
@@ -457,17 +495,17 @@ fn wordForward(self: *Editor) void {
 }
 
 /// `e`: select to the next word end, skipping initial newline characters.
-fn wordEnd(self: *Editor) void {
+fn wordEnd(self: *Editor, extend: bool) void {
     var previous = self.sel.head;
     var next = self.posForward(previous) orelse return;
-    var anchor = previous;
+    var anchor = if (extend) self.sel.anchor else previous;
 
     while (self.isNewline(next)) {
         previous = next;
         next = self.posForward(next) orelse return;
-        anchor = next;
+        if (!extend) anchor = next;
     }
-    if (self.isNewline(previous)) anchor = next;
+    if (self.isNewline(previous) and !extend) anchor = next;
 
     const start = next;
     while (true) {
@@ -477,7 +515,7 @@ fn wordEnd(self: *Editor) void {
             if (Pos.eql(next, start)) {
                 // At a word end, leave the old endpoint behind and select
                 // the following whitespace through the next word's end.
-                anchor = next;
+                if (!extend) anchor = next;
             } else {
                 break;
             }
@@ -490,18 +528,18 @@ fn wordEnd(self: *Editor) void {
 }
 
 /// `b`: select to the previous word start, stopping at newline boundaries.
-fn wordBackward(self: *Editor) void {
+fn wordBackward(self: *Editor, extend: bool) void {
     var previous = self.sel.head;
     var next = self.posBackward(previous) orelse return;
-    var anchor = previous;
+    var anchor = if (extend) self.sel.anchor else previous;
 
     // Cross initial newlines without including them in the new selection.
     while (self.isNewline(next)) {
         previous = next;
         next = self.posBackward(next) orelse return;
-        anchor = next;
+        if (!extend) anchor = next;
     }
-    if (self.isNewline(previous)) anchor = next;
+    if (self.isNewline(previous) and !extend) anchor = next;
 
     const start = next;
     while (true) {
@@ -510,7 +548,7 @@ fn wordBackward(self: *Editor) void {
         if (boundary) {
             if (Pos.eql(next, start)) {
                 // The old cursor belongs to the selection we just left.
-                anchor = next;
+                if (!extend) anchor = next;
             } else {
                 break;
             }
@@ -778,9 +816,10 @@ test "w separates punctuation and indentation at newline boundaries" {
     _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
 
     const expected = [_][]const u8{
-        "pub ", "const ", "Mode ", "= ", "enum ", "{",
-        "    ", "normal", ",", "    ", "insert", ",",
-        "    ", "select", ",", "    ", "goto", ", ", "// ",
+        "pub ", "const ", "Mode ", "= ",   "enum ",  "{",
+        "    ", "normal", ",",     "    ", "insert", ",",
+        "    ", "select", ",",     "    ", "goto",   ", ",
+        "// ",
     };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'w' });
@@ -788,6 +827,42 @@ test "w separates punctuation and indentation at newline boundaries" {
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings(word, selected);
     }
+}
+
+test "repeated w in select mode selects multiple words" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Vix! This is cool!");
+    const expected = "Hello world from Vix";
+    // enter select mode
+    editor.mode = .select;
+    // press `w` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'w' });
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings(expected, selected);
+}
+
+test "repeated e in select mode selects multiple words" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Vix! This is cool!");
+    const expected = "Hello world from";
+    // enter select mode
+    editor.mode = .select;
+    // press `e` e times
+    for (0..3) |_| try editor.handleKey(.{ .codepoint = 'e' });
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings(expected, selected);
 }
 
 test "b separates words indentation and punctuation as in the recording" {
@@ -802,9 +877,9 @@ test "b separates words indentation and punctuation as in the recording" {
     editor.moveTo(.{ .row = 4, .col = 8 }, false);
 
     const expected = [_][]const u8{
-        "goto", "    ", ",", "select", "    ", ",",
-        "insert", "    ", ",", "normal", "    ", "{",
-        "enum ", "= ", "Mode ", "const ", "pub ",
+        "goto",   "    ", ",",     "select", "    ", ",",
+        "insert", "    ", ",",     "normal", "    ", "{",
+        "enum ",  "= ",   "Mode ", "const ", "pub ",
     };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'b' });
@@ -814,7 +889,7 @@ test "b separates words indentation and punctuation as in the recording" {
         try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
     }
     const at_start = editor.sel;
-    editor.wordBackward();
+    editor.wordBackward(false);
     try std.testing.expectEqualDeep(at_start, editor.sel);
 }
 
@@ -829,11 +904,31 @@ test "b from within a word includes the cursor and skips initial blank lines" {
     editor.moveTo(.{ .row = 2, .col = 6 }, false);
     const expected = [_][]const u8{ "bet", "    ", "alpha" };
     for (expected) |word| {
-        editor.wordBackward();
+        editor.wordBackward(false);
         const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings(word, selected);
     }
+}
+
+test "repeated b in select mode after w undoes selections" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Vix! This is cool!");
+    const expected = "H";
+    // enter select mode
+    editor.mode = .select;
+    // press `w` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'w' });
+    // press `b` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'b' });
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings(expected, selected);
 }
 
 test "e selects successive word ends as in the recording" {
@@ -846,9 +941,9 @@ test "e selects successive word ends as in the recording" {
     _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
 
     const expected = [_][]const u8{
-        "pub", " const", " Mode", " =", " enum", " {",
-        "    normal", ",", "    insert", ",", "    select", ",",
-        "    goto", ",", " //", " minor", " mode",
+        "pub",        " const", " Mode",      " =",     " enum",      " {",
+        "    normal", ",",      "    insert", ",",      "    select", ",",
+        "    goto",   ",",      " //",        " minor", " mode",
     };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'e' });
@@ -870,7 +965,7 @@ test "e from within a word includes the cursor and skips initial blank lines" {
     editor.moveTo(.{ .col = 2 }, false);
     const expected = [_][]const u8{ "pha", "    beta" };
     for (expected) |word| {
-        editor.wordEnd();
+        editor.wordEnd(false);
         const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings(word, selected);
