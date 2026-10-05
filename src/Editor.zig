@@ -230,15 +230,15 @@ fn gotoKey(self: *Editor, key: vaxis.Key) !void {
 fn insertKey(self: *Editor, key: vaxis.Key) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
         self.mode = .normal;
-        self.sel.collapse();
     } else if (key.matches(vaxis.Key.enter, .{})) {
-        try self.buffer.splitLine(self.sel.head);
-        self.moveTo(.{ .row = self.sel.head.row + 1, .col = 0 }, false);
+        try self.insertBytes("\n");
     } else if (key.matches(vaxis.Key.backspace, .{})) {
         const head = self.sel.head;
         const prev = self.posBackward(head) orelse return;
         try self.buffer.deleteRange(prev, prev);
-        self.moveTo(prev, false);
+        self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, head);
+        self.sel.head = prev;
+        self.goal_col = prev.col;
     } else if (key.matches(vaxis.Key.tab, .{})) {
         try self.insertBytes("    ");
     } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
@@ -255,8 +255,88 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
 }
 
 fn insertBytes(self: *Editor, text: []const u8) !void {
-    try self.buffer.insertSlice(self.sel.head, text);
-    self.moveTo(.{ .row = self.sel.head.row, .col = self.sel.head.col + text.len }, false);
+    const start = self.sel.head;
+    const end = try self.buffer.insertText(start, text);
+    self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
+    self.sel.head = end;
+    self.goal_col = end.col;
+}
+
+/// Map a position through deletion of the half-open range [start, end).
+fn posAfterDeletion(pos: Pos, start: Pos, end: Pos) Pos {
+    if (Pos.lessThan(pos, start)) return pos;
+    if (Pos.lessThan(pos, end)) return start;
+    return .{
+        .row = pos.row - (end.row - start.row),
+        .col = if (pos.row == end.row) start.col + pos.col - end.col else pos.col,
+    };
+}
+
+test "insert before a selection keeps original text selected through typing and escape" {
+    for ([_]u21{ 'i', 'I' }) |key| {
+        for ([_]bool{ false, true }) |reverse| {
+            var editor: Editor = .{
+                .alloc = std.testing.allocator,
+                .io = undefined,
+                .buffer = try .init(std.testing.allocator),
+                .mode = .select,
+                .sel = .{ .anchor = .{}, .head = .{ .col = 7 } },
+            };
+            defer editor.deinit();
+            _ = try editor.buffer.insertText(.{}, "const std = value;");
+            if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+            try editor.handleKey(.{ .codepoint = key });
+            try editor.handleKey(.{ .codepoint = 'o', .text = "o" });
+            try editor.handleKey(.{ .codepoint = 'k', .text = "k" });
+            try std.testing.expectEqualStrings("okconst std = value;", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = 2 }, editor.sel.head);
+            try std.testing.expectEqualDeep(Pos{ .col = 9 }, editor.sel.anchor);
+            const before_escape = editor.sel;
+            try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
+            try std.testing.expectEqual(Mode.normal, editor.mode);
+            try std.testing.expectEqualDeep(before_escape, editor.sel);
+            const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+            defer editor.alloc.free(selected);
+            try std.testing.expectEqualStrings("const st", selected);
+        }
+    }
+}
+
+test "insert tab newline and backspace preserve a multiline selection" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+        .mode = .select,
+        .sel = .{ .anchor = .{ .col = 2 }, .head = .{ .row = 1, .col = 1 } },
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "alpha\nbeta");
+    try editor.handleKey(.{ .codepoint = 'i' });
+    const original = editor.sel;
+    try editor.handleKey(.{ .codepoint = vaxis.Key.tab });
+    try editor.handleKey(.{ .codepoint = vaxis.Key.enter });
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("pha\nbe", selected);
+    // Delete the inserted newline, then the four inserted spaces.
+    for (0..5) |_| try editor.handleKey(.{ .codepoint = vaxis.Key.backspace });
+    try std.testing.expectEqualDeep(original, editor.sel);
+    try std.testing.expectEqualStrings("alpha", editor.buffer.line(0));
+    try std.testing.expectEqualStrings("beta", editor.buffer.line(1));
+}
+
+test "typing with a collapsed insert selection keeps it collapsed" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+        .mode = .insert,
+    };
+    defer editor.deinit();
+    try editor.insertBytes("hello\nworld");
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 5 }, editor.sel.head);
 }
 
 fn selectKey(self: *Editor, key: vaxis.Key) !void {
@@ -309,6 +389,14 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('P', .{})) {
         try self.paste(.before);
         self.mode = .normal;
+    }
+    // Entering insert mode
+    else if (key.matchesAny(&.{ 'i', 'I' }, .{})) {
+        if (Pos.lessThan(self.sel.anchor, self.sel.head)) {
+            std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+        }
+        self.goal_col = self.sel.head.col;
+        self.mode = .insert;
     }
 }
 
@@ -366,6 +454,29 @@ fn enterNormal(self: *Editor) void {
 fn enterInsert(self: *Editor) void {
     self.mode = .insert;
     self.sel.collapse();
+}
+
+test "i and I in select mode preserve the range with the cursor at its beginning" {
+    for ([_]u21{ 'i', 'I' }) |key| {
+        for ([_]bool{ false, true }) |reverse| {
+            var editor: Editor = .{
+                .alloc = std.testing.allocator,
+                .io = undefined,
+                .buffer = try .init(std.testing.allocator),
+                .mode = .select,
+                .sel = .{ .anchor = .{ .col = 1 }, .head = .{ .row = 1, .col = 2 } },
+            };
+            defer editor.deinit();
+            _ = try editor.buffer.insertText(.{}, "alpha\nbeta");
+            if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+            const original = editor.sel;
+            try editor.handleKey(.{ .codepoint = key });
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expectEqualDeep(original.min(), editor.sel.head);
+            try std.testing.expectEqualDeep(original.max(), editor.sel.anchor);
+            try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -604,8 +715,49 @@ fn paste(self: *Editor, where: enum { before, after }) !void {
         .before => self.sel.min(),
         .after => self.posForwardOrEnd(self.sel.max()),
     };
-    _ = try self.buffer.insertText(target, self.register.items);
-    self.moveTo(target, false);
+    const end = try self.buffer.insertText(target, self.register.items);
+    if (self.mode == .select) {
+        self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
+        self.sel.head = posAfterInsertion(self.sel.head, target, end);
+        self.goal_col = self.sel.head.col;
+    } else {
+        self.moveTo(target, false);
+    }
+}
+
+fn posAfterInsertion(pos: Pos, start: Pos, end: Pos) Pos {
+    if (Pos.lessThan(pos, start)) return pos;
+    return .{
+        .row = pos.row + end.row - start.row,
+        .col = if (pos.row == start.row) end.col + pos.col - start.col else pos.col,
+    };
+}
+
+test "paste in select mode preserves selected text and returns to normal" {
+    for ([_]u21{ 'p', 'P' }) |key| {
+        for ([_]bool{ false, true }) |reverse| {
+            var editor: Editor = .{
+                .alloc = std.testing.allocator,
+                .io = undefined,
+                .buffer = try .init(std.testing.allocator),
+                .mode = .select,
+                .sel = .{ .anchor = .{ .col = 6 }, .head = .{ .col = 11 } },
+            };
+            defer editor.deinit();
+            _ = try editor.buffer.insertText(.{}, "const Buffer = value;");
+            if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+            try editor.register.appendSlice(editor.alloc, "new\ntext");
+            const original = editor.sel;
+            try editor.handleKey(.{ .codepoint = key });
+            try std.testing.expectEqual(Mode.normal, editor.mode);
+            const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+            defer editor.alloc.free(selected);
+            try std.testing.expectEqualStrings("Buffer", selected);
+            try std.testing.expectEqual(reverse, Pos.lessThan(editor.sel.head, editor.sel.anchor));
+            if (key == 'p') try std.testing.expectEqualDeep(original, editor.sel);
+            try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+        }
+    }
 }
 
 fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
