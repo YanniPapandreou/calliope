@@ -12,6 +12,21 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("vaxis", vaxis.module("vaxis"));
 
+    exe_mod.addIncludePath(
+        b.path("vendor/tree-sitter/lib/include"),
+    );
+
+    exe_mod.addIncludePath(
+        b.path("vendor/tree-sitter/lib/src"),
+    );
+
+    exe_mod.addCSourceFile(.{
+        .file = b.path("vendor/tree-sitter/lib/src/lib.c"),
+        .flags = &.{"-std=c11"},
+    });
+
+    exe_mod.link_libc = true;
+
     const exe = b.addExecutable(.{
         .name = "vix",
         .root_module = exe_mod,
