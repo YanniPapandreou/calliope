@@ -253,6 +253,21 @@ pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
     return cur;
 }
 
+pub fn toOwnedSource(
+    self: *const Buffer,
+    alloc: std.mem.Allocator,
+) ![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(alloc);
+
+    for (self.lines.items, 0..) |l, row| {
+        if (row > 0) try source.append(alloc, '\n');
+        try source.appendSlice(alloc, l.items);
+    }
+
+    return source.toOwnedSlice(alloc);
+}
+
 test "deleteRange within a line" {
     var buf: Buffer = try .init(std.testing.allocator);
     defer buf.deinit();
@@ -321,4 +336,18 @@ test "copyRange round trips through insertText" {
     const text = try buf.copyRange(.{ .row = 0, .col = 1 }, .{ .row = 1, .col = 1 }, std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("ne\ntw", text);
+}
+
+test "source preserves line breaks and trailing newline" {
+    const alloc = std.testing.allocator;
+
+    var buffer = try Buffer.init(alloc);
+    defer buffer.deinit();
+
+    _ = try buffer.insertText(.{}, "const x = 42;\n");
+
+    const source = try buffer.toOwnedSource(alloc);
+    defer alloc.free(source);
+
+    try std.testing.expectEqualStrings("const x = 42;\n", source);
 }

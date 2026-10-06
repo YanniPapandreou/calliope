@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const vaxis = @import("vaxis");
+const tree_sitter = @import("tree_sitter.zig");
 
 const Buffer = @import("Buffer.zig");
 const Pos = Buffer.Pos;
@@ -79,6 +80,8 @@ cmd: std.ArrayList(u8) = .empty,
 register: std.ArrayList(u8) = .empty,
 /// Count array to store `count` digits in normal mode
 count: std.ArrayList(u8) = .empty,
+/// Highlights array to store the syntax highlights
+highlights: ?[]tree_sitter.Highlight = null,
 
 pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
     return .{
@@ -94,6 +97,7 @@ pub fn deinit(self: *Editor) void {
     self.cmd.deinit(self.alloc);
     self.register.deinit(self.alloc);
     self.count.deinit(self.alloc);
+    if (self.highlights) |highlights| self.alloc.free(highlights);
     self.* = undefined;
 }
 
@@ -107,6 +111,14 @@ pub fn open(self: *Editor, path: []const u8) !void {
         },
         else => return err,
     };
+
+    if (std.mem.endsWith(u8, path, ".zig")) {
+        try self.refreshHighlights();
+    } else {
+        if (self.highlights) |old| self.alloc.free(old);
+        self.highlights = null;
+    }
+
     try self.setStatus("\"{s}\" {d} lines", .{ path, self.buffer.lineCount() });
 }
 
@@ -965,6 +977,10 @@ fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize,
 
     // The text itself, one cell per byte (we assume ASCII).
     const l = self.buffer.line(row);
+    var line_start: usize = 0;
+    for (0..row) |previous_row| {
+        line_start += self.buffer.lineLen(previous_row) + 1;
+    }
     const show_sel = !Pos.eql(self.sel.anchor, self.sel.head);
     var col = self.left;
     x = gutter;
@@ -986,7 +1002,10 @@ fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize,
         }
         win.writeCell(@intCast(x), y, .{
             .char = .{ .grapheme = charGrapheme(l[col]), .width = 1 },
-            .style = if (selected) selection_style else .{},
+            .style = if (selected)
+                selection_style
+            else
+                self.syntaxStyle(line_start + col),
         });
     }
 }
@@ -1071,6 +1090,32 @@ fn numDigits(n: usize) usize {
     var value = n;
     while (value >= 10) : (value /= 10) digits += 1;
     return digits;
+}
+
+fn refreshHighlights(self: *Editor) !void {
+    const source = try self.buffer.toOwnedSource(self.alloc);
+    defer self.alloc.free(source);
+
+    const highlights = try tree_sitter.highlight(self.alloc, source);
+
+    if (self.highlights) |old| self.alloc.free(old);
+    self.highlights = highlights;
+}
+
+fn syntaxStyle(self: *const Editor, byte_offset: usize) vaxis.Style {
+    const highlights = self.highlights orelse return .{};
+
+    for (highlights) |highlight| {
+        if (byte_offset >= highlight.start_byte and
+            byte_offset < highlight.end_byte)
+        {
+            return switch (highlight.kind) {
+                .variable => .{ .fg = .{ .index = 6 } },
+                .number => .{ .fg = .{ .index = 3 } },
+            };
+        }
+    }
+    return .{};
 }
 
 test {
