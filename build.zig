@@ -25,6 +25,15 @@ pub fn build(b: *std.Build) void {
         .flags = &.{"-std=c11"},
     });
 
+    exe_mod.addIncludePath(
+        b.path("vendor/tree-sitter-zig/src"),
+    );
+
+    exe_mod.addCSourceFile(.{
+        .file = b.path("vendor/tree-sitter-zig/src/parser.c"),
+        .flags = &.{"-std=c11"},
+    });
+
     exe_mod.link_libc = true;
 
     const exe = b.addExecutable(.{
