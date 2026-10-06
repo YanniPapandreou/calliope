@@ -77,6 +77,8 @@ status: std.ArrayList(u8) = .empty,
 cmd: std.ArrayList(u8) = .empty,
 /// The yank register used by `y` and `p`.
 register: std.ArrayList(u8) = .empty,
+/// Count array to store `count` digits in normal mode
+count: std.ArrayList(u8) = .empty,
 
 pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
     return .{
@@ -91,6 +93,7 @@ pub fn deinit(self: *Editor) void {
     self.status.deinit(self.alloc);
     self.cmd.deinit(self.alloc);
     self.register.deinit(self.alloc);
+    self.count.deinit(self.alloc);
     self.* = undefined;
 }
 
@@ -135,7 +138,13 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         self.moveTo(self.posRight(self.sel.head), false);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-        self.moveVertical(1, false);
+        if (self.count.items.len == 0) {
+            self.moveVertical(1, false);
+        } else {
+            const num = try std.fmt.parseInt(isize, self.count.items, 10);
+            self.count.clearRetainingCapacity();
+            self.moveVertical(num, false);
+        }
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
         self.moveVertical(-1, false);
     } else if (key.matches('d', .{ .ctrl = true })) {
@@ -216,6 +225,11 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('c', .{ .ctrl = true })) {
         self.should_quit = true;
     }
+    // handle digits (append into `count` field)
+    else if (key.matchesAny(&.{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' }, .{})) {
+        const digit: u8 = @intCast(key.codepoint);
+        try self.count.append(self.alloc, digit);
+    }
 }
 
 fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
@@ -265,6 +279,22 @@ test "ge handles empty last lines and nonempty last lines" {
         try std.testing.expect(!editor.buffer.modified);
         try std.testing.expectEqual(line_count, editor.buffer.lineCount());
     }
+}
+
+test "numeric count moves the requested number of lines" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "one\ntwo\nthree\nfour");
+
+    try editor.handleKey(.{ .codepoint = '2' });
+    try editor.handleKey(.{ .codepoint = 'j' });
+
+    try std.testing.expectEqual(@as(usize, 2), editor.sel.head.row);
+    try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
 }
 
 fn insertKey(self: *Editor, key: vaxis.Key) !void {
