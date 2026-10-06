@@ -59,4 +59,5 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = Editor;
+    _ = @import("tree_sitter.zig");
 }
