@@ -135,19 +135,15 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Movement: plain motions collapse the selection to the cursor.
     if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveTo(self.posLeft(self.sel.head, count), false);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveTo(self.posRight(self.sel.head, count), false);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveVertical(@intCast(count), false);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveVertical(-@as(isize, @intCast(count)), false);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1, false);
@@ -158,21 +154,17 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // selection over the text they moved across.
     else if (key.matches('w', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.wordForward(false, count);
     } else if (key.matches('e', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.wordEnd(false, count);
     } else if (key.matches('b', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.wordBackward(false, count);
     }
     // Selections
     else if (key.matches('x', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.selectLine(count);
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
@@ -189,11 +181,9 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         try self.yank();
     } else if (key.matches('p', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         try self.paste(.after, count);
     } else if (key.matches('P', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         try self.paste(.before, count);
     }
     // Entering insert mode
@@ -268,6 +258,7 @@ fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
 }
 
 fn parseCount(self: *Editor) !usize {
+    defer self.count.clearRetainingCapacity();
     if (self.count.items.len == 0) {
         return 1;
     }
@@ -439,19 +430,15 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     // motions which extend selections
     else if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveTo(self.posLeft(self.sel.head, count), true);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveTo(self.posRight(self.sel.head, count), true);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveVertical(@intCast(count), true);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.moveVertical(-@as(isize, @intCast(count)), true);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1, true);
@@ -461,21 +448,17 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     // word motions which extend selections
     else if (key.matches('w', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.wordForward(true, count);
     } else if (key.matches('e', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.wordEnd(true, count);
     } else if (key.matches('b', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.wordBackward(true, count);
     }
     // selections
     else if (key.matches('x', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         self.selectLine(count);
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
@@ -494,12 +477,10 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         self.mode = .normal;
     } else if (key.matches('p', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         try self.paste(.after, count);
         self.mode = .normal;
     } else if (key.matches('P', .{})) {
         const count = try self.parseCount();
-        self.count.clearRetainingCapacity();
         try self.paste(.before, count);
         self.mode = .normal;
     }
