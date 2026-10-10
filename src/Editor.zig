@@ -202,15 +202,11 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
         self.enterInsert();
     } else if (key.matches('o', .{})) {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
-        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
-        self.enterInsert();
+        const count = try self.parseCount();
+        try self.openBelow(count);
     } else if (key.matches('O', .{})) {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = 0 });
-        self.moveTo(.{ .row = row, .col = 0 }, false);
-        self.enterInsert();
+        const count = try self.parseCount();
+        try self.openAbove(count);
     }
     // Select mode
     else if (key.matches('v', .{})) {
@@ -500,15 +496,11 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         self.goal_col = self.sel.head.col;
         self.mode = .insert;
     } else if (key.matches('o', .{})) {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
-        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
-        self.enterInsert();
+        const count = try self.parseCount();
+        try self.openBelow(count);
     } else if (key.matches('O', .{})) {
-        const row = self.sel.min().row;
-        try self.buffer.splitLine(.{ .row = row, .col = 0 });
-        self.moveTo(.{ .row = row, .col = 0 }, false);
-        self.enterInsert();
+        const count = try self.parseCount();
+        try self.openAbove(count);
     }
     // Minor modes
     else if (key.matches('g', .{})) {
@@ -981,6 +973,26 @@ fn posAfterInsertion(pos: Pos, start: Pos, end: Pos) Pos {
         .row = pos.row + end.row - start.row,
         .col = if (pos.row == start.row) end.col + pos.col - start.col else pos.col,
     };
+}
+
+fn openBelow(self: *Editor, count: usize) !void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| {
+        const row = self.sel.head.row;
+        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
+        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
+    }
+    self.enterInsert();
+}
+
+fn openAbove(self: *Editor, count: usize) !void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| {
+        const row = self.sel.head.row;
+        try self.buffer.splitLine(.{ .row = row, .col = 0 });
+        self.moveTo(.{ .row = row, .col = 0 }, false);
+    }
+    self.enterInsert();
 }
 
 // TODO: maybe move to a test helpers module?
@@ -1550,4 +1562,95 @@ test "escape key invalidates count" {
     try std.testing.expectEqual('2', editor.count.items[0]);
     try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
     try std.testing.expectEqual(0, editor.count.items.len);
+}
+
+test "o opens a new line below" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "o");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("\n", selected);
+    try std.testing.expectEqual(2, editor.buffer.lineCount());
+    const expected_lines = [_][]const u8{ "Hello from Calliope!", "" };
+    for (expected_lines, 0..) |expected, i| {
+        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "O opens a new line above" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "O");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("\n", selected);
+    try std.testing.expectEqual(2, editor.buffer.lineCount());
+    const expected_lines = [_][]const u8{ "", "Hello from Calliope!" };
+    for (expected_lines, 0..) |expected, i| {
+        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "count with o opens several new lines below" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "3o");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("\n", selected);
+    try std.testing.expectEqual(4, editor.buffer.lineCount());
+    const expected_lines = [_][]const u8{ "Hello from Calliope!", "", "", "" };
+    for (expected_lines, 0..) |expected, i| {
+        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "count with O opens several new lines above" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "3O");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("\n", selected);
+    try std.testing.expectEqual(4, editor.buffer.lineCount());
+    const expected_lines = [_][]const u8{ "", "", "", "Hello from Calliope!" };
+    for (expected_lines, 0..) |expected, i| {
+        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "count bigger than 1 with o/O creates several cursors/selections" {
+    // TODO: after implementing multiple selections/cursors
+    // make sure o/O with count > 1 creates multiple selections/cursors
+    // on each line
+    return error.SkipZigTest;
 }
