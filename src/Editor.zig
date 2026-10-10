@@ -134,17 +134,21 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
 fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Movement: plain motions collapse the selection to the cursor.
     if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
-        self.moveTo(self.posLeft(self.sel.head), false);
+        const count: usize = @intCast(try self.parseCount());
+        self.count.clearRetainingCapacity();
+        self.moveTo(self.posLeft(self.sel.head, count), false);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
-        self.moveTo(self.posRight(self.sel.head), false);
+        const count: usize = @intCast(try self.parseCount());
+        self.count.clearRetainingCapacity();
+        self.moveTo(self.posRight(self.sel.head, count), false);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-        const num = try self.parseCount();
+        const count = try self.parseCount();
         self.count.clearRetainingCapacity();
-        self.moveVertical(num, false);
+        self.moveVertical(count, false);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
-        const num = try self.parseCount();
+        const count = try self.parseCount();
         self.count.clearRetainingCapacity();
-        self.moveVertical(-num, false);
+        self.moveVertical(-count, false);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1, false);
     } else if (key.matches('u', .{ .ctrl = true })) {
@@ -254,7 +258,10 @@ fn parseCount(self: *Editor) !isize {
     if (self.count.items.len == 0) {
         return 1;
     }
-    return std.fmt.parseInt(isize, self.count.items, 10);
+    const num = try std.fmt.parseInt(isize, self.count.items, 10);
+    // to avoid having to handle special case of 0
+    if (num == 0) return 1;
+    return num;
 }
 
 test "ge handles empty last lines and nonempty last lines" {
@@ -318,8 +325,8 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
         try self.insertBytes("    ");
     } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
         switch (key.codepoint) {
-            vaxis.Key.left => self.moveTo(self.posLeft(self.sel.head), false),
-            vaxis.Key.right => self.moveTo(self.posRight(self.sel.head), false),
+            vaxis.Key.left => self.moveTo(self.posLeft(self.sel.head, 1), false),
+            vaxis.Key.right => self.moveTo(self.posRight(self.sel.head, 1), false),
             vaxis.Key.up => self.moveVertical(-1, false),
             vaxis.Key.down => self.moveVertical(1, false),
             else => unreachable,
@@ -418,17 +425,21 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
     // motions which extend selections
     else if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
-        self.moveTo(self.posLeft(self.sel.head), true);
+        const count: usize = @intCast(try self.parseCount());
+        self.count.clearRetainingCapacity();
+        self.moveTo(self.posLeft(self.sel.head, count), true);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
-        self.moveTo(self.posRight(self.sel.head), true);
+        const count: usize = @intCast(try self.parseCount());
+        self.count.clearRetainingCapacity();
+        self.moveTo(self.posRight(self.sel.head, count), true);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-        const num = try self.parseCount();
+        const count = try self.parseCount();
         self.count.clearRetainingCapacity();
-        self.moveVertical(num, true);
+        self.moveVertical(count, true);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
-        const num = try self.parseCount();
+        const count = try self.parseCount();
         self.count.clearRetainingCapacity();
-        self.moveVertical(-num, true);
+        self.moveVertical(-count, true);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1, true);
     } else if (key.matches('u', .{ .ctrl = true })) {
@@ -639,13 +650,20 @@ test "motions dismiss status while ignored startup keys preserve it" {
     }
 }
 
-fn posLeft(self: *Editor, pos: Pos) Pos {
+fn posLeftOnce(self: *Editor, pos: Pos) Pos {
     if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
     if (pos.row > 0) return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
     return pos;
 }
 
-fn posRight(self: *Editor, pos: Pos) Pos {
+fn posLeft(self: *Editor, pos: Pos, count: usize) Pos {
+    std.debug.assert(count > 0);
+    var new_pos: Pos = pos;
+    for (0..count) |_| new_pos = self.posLeftOnce(new_pos);
+    return new_pos;
+}
+
+fn posRightOnce(self: *Editor, pos: Pos) Pos {
     if (pos.col < self.buffer.lineLen(pos.row)) {
         return .{ .row = pos.row, .col = pos.col + 1 };
     }
@@ -653,6 +671,13 @@ fn posRight(self: *Editor, pos: Pos) Pos {
         return .{ .row = pos.row + 1, .col = 0 };
     }
     return pos;
+}
+
+fn posRight(self: *Editor, pos: Pos, count: usize) Pos {
+    std.debug.assert(count > 0);
+    var new_pos: Pos = pos;
+    for (0..count) |_| new_pos = self.posRightOnce(new_pos);
+    return new_pos;
 }
 
 test "right motion reaches trailing empty line and stops at EOF" {
@@ -1300,4 +1325,82 @@ test "e from within a word includes the cursor and skips initial blank lines" {
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings(word, selected);
     }
+}
+
+test "count works with h,j,k,l in normal mode" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    const expected_1 = "w";
+    const expected_2 = "e";
+    const expected_3 = "i";
+    const expected_4 = "e";
+    // simulate typing `6l`
+    try editor.handleKey(.{ .codepoint = '6' });
+    try editor.handleKey(.{ .codepoint = 'l' });
+    const selected_1 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_1);
+    try std.testing.expectEqualStrings(expected_1, selected_1);
+    // simulate typing `5h`
+    try editor.handleKey(.{ .codepoint = '5' });
+    try editor.handleKey(.{ .codepoint = 'h' });
+    const selected_2 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_2);
+    try std.testing.expectEqualStrings(expected_2, selected_2);
+    // simulate typing `2j`
+    try editor.handleKey(.{ .codepoint = '2' });
+    try editor.handleKey(.{ .codepoint = 'j' });
+    const selected_3 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_3);
+    try std.testing.expectEqualStrings(expected_3, selected_3);
+    // simulate typing `3k`
+    try editor.handleKey(.{ .codepoint = '3' });
+    try editor.handleKey(.{ .codepoint = 'k' });
+    const selected_4 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_4);
+    try std.testing.expectEqualStrings(expected_4, selected_4);
+}
+
+test "count works with h,j,k,l in select mode" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    const expected_1 = "Hello w";
+    const expected_2 = "He";
+    const expected_3 = "Hello world from Calliope!\nThis is cool!\nLi";
+    const expected_4 = "He";
+    // enter select mode
+    editor.mode = .select;
+    // simulate typing `6l`
+    try editor.handleKey(.{ .codepoint = '6' });
+    try editor.handleKey(.{ .codepoint = 'l' });
+    const selected_1 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_1);
+    try std.testing.expectEqualStrings(expected_1, selected_1);
+    // simulate typing `5h`
+    try editor.handleKey(.{ .codepoint = '5' });
+    try editor.handleKey(.{ .codepoint = 'h' });
+    const selected_2 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_2);
+    try std.testing.expectEqualStrings(expected_2, selected_2);
+    // simulate typing `2j`
+    try editor.handleKey(.{ .codepoint = '2' });
+    try editor.handleKey(.{ .codepoint = 'j' });
+    const selected_3 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_3);
+    try std.testing.expectEqualStrings(expected_3, selected_3);
+    // simulate typing `3k`
+    try editor.handleKey(.{ .codepoint = '3' });
+    try editor.handleKey(.{ .codepoint = 'k' });
+    const selected_4 = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected_4);
+    try std.testing.expectEqualStrings(expected_4, selected_4);
 }
