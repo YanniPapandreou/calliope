@@ -41,6 +41,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len > 1) try editor.open(args[1]);
 
+    try vx.resize(alloc, tty.writer(), try tty.getWinsize());
+    editor.draw(vx.window());
+    try vx.render(tty.writer());
+
     while (!editor.should_quit) {
         // Block until at least one event arrives...
         try loop.pollEvent();

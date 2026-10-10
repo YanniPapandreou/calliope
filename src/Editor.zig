@@ -504,6 +504,8 @@ fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
         self.mode = .normal;
     } else if (key.matches(vaxis.Key.enter, .{})) {
         try self.runCommand(extend);
+        // restore appropriate mode
+        self.mode = if (extend) .select else .normal;
     } else if (key.matches(vaxis.Key.backspace, .{})) {
         if (self.cmd.items.len == 0) {
             self.mode = .normal;
@@ -516,6 +518,7 @@ fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
 }
 
 fn runCommand(self: *Editor, extend: bool) !void {
+    self.status.clearRetainingCapacity();
     var it = std.mem.tokenizeScalar(u8, self.cmd.items, ' ');
     const name = it.next() orelse return;
     const arg = it.next();
@@ -552,11 +555,6 @@ fn runCommand(self: *Editor, extend: bool) !void {
         else
             self.buffer.lineCount() - 2;
         self.moveTo(.{ .row = goto_line, .col = 0 }, extend);
-        if (self.mode == .command_extend) {
-            self.mode = .select;
-        } else {
-            self.mode = .normal;
-        }
     }
 }
 
@@ -598,9 +596,33 @@ test "i in select mode preserves the range with the cursor at its beginning" {
 /// Move the cursor (the selection head) to `pos`. When `extend` is false
 /// the anchor follows, collapsing the selection.
 fn moveTo(self: *Editor, pos: Pos, extend: bool) void {
+    self.status.clearRetainingCapacity();
     self.sel.head = self.buffer.clamp(pos);
     if (!extend) self.sel.anchor = self.sel.head;
     self.goal_col = self.sel.head.col;
+}
+
+test "motions dismiss status while ignored startup keys preserve it" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "hello world\nnext line");
+    try editor.setStatus("opening message", .{});
+    try editor.handleKey(.{ .codepoint = vaxis.Key.f3 });
+    try std.testing.expectEqualStrings("opening message", editor.status.items);
+
+    for ([_]Mode{ .normal, .select }) |mode| {
+        for ([_]u21{ 'h', 'j', 'k', 'l', 'w', 'e', 'b', 'x', vaxis.Key.down }) |key| {
+            editor.mode = mode;
+            editor.sel = .{};
+            try editor.setStatus("bytes written", .{});
+            try editor.handleKey(.{ .codepoint = key });
+            try std.testing.expectEqual(@as(usize, 0), editor.status.items.len);
+        }
+    }
 }
 
 fn posLeft(self: *Editor, pos: Pos) Pos {
@@ -711,6 +733,7 @@ fn posBackward(self: *Editor, pos: Pos) ?Pos {
 
 /// `w`: select to the next word start, stopping at newline boundaries.
 fn wordForward(self: *Editor, extend: bool) void {
+    self.status.clearRetainingCapacity();
     var previous = self.sel.head;
     var next = self.posForward(previous) orelse return;
     var anchor = if (extend) self.sel.anchor else previous;
@@ -744,6 +767,7 @@ fn wordForward(self: *Editor, extend: bool) void {
 
 /// `e`: select to the next word end, skipping initial newline characters.
 fn wordEnd(self: *Editor, extend: bool) void {
+    self.status.clearRetainingCapacity();
     var previous = self.sel.head;
     var next = self.posForward(previous) orelse return;
     var anchor = if (extend) self.sel.anchor else previous;
@@ -777,6 +801,7 @@ fn wordEnd(self: *Editor, extend: bool) void {
 
 /// `b`: select to the previous word start, stopping at newline boundaries.
 fn wordBackward(self: *Editor, extend: bool) void {
+    self.status.clearRetainingCapacity();
     var previous = self.sel.head;
     var next = self.posBackward(previous) orelse return;
     var anchor = if (extend) self.sel.anchor else previous;
@@ -810,6 +835,7 @@ fn wordBackward(self: *Editor, extend: bool) void {
 
 /// `x`: select the whole current line; press again to extend downwards.
 fn selectLine(self: *Editor) void {
+    self.status.clearRetainingCapacity();
     const lo = self.sel.min();
     var hi = self.sel.max();
     const full_line = self.sel.anchor.col == 0 and
