@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.link_libc = true;
 
     const exe = b.addExecutable(.{
-        .name = "vix",
+        .name = "calliope",
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
