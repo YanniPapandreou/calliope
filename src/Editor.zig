@@ -1126,8 +1126,8 @@ test "repeated w in select mode selects multiple words" {
         .buffer = try .init(std.testing.allocator),
     };
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Vix! This is cool!");
-    const expected = "Hello world from Vix";
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope! This is cool!");
+    const expected = "Hello world from Calliope";
     // enter select mode
     editor.mode = .select;
     // press `w` 4 times
@@ -1144,7 +1144,7 @@ test "repeated e in select mode selects multiple words" {
         .buffer = try .init(std.testing.allocator),
     };
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Vix! This is cool!");
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope! This is cool!");
     const expected = "Hello world from";
     // enter select mode
     editor.mode = .select;
@@ -1208,7 +1208,7 @@ test "repeated b in select mode after w undoes selections" {
         .buffer = try .init(std.testing.allocator),
     };
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Vix! This is cool!");
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope! This is cool!");
     const expected = "H";
     // enter select mode
     editor.mode = .select;
