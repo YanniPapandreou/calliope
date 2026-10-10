@@ -171,7 +171,9 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
     // Selections
     else if (key.matches('x', .{})) {
-        self.selectLine(1);
+        const count = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        self.selectLine(count);
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
     } else if (key.matches(';', .{ .alt = true })) {
@@ -467,7 +469,9 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
     // selections
     else if (key.matches('x', .{})) {
-        self.selectLine(1);
+        const count = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        self.selectLine(count);
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
     } else if (key.matches(';', .{ .alt = true })) {
@@ -1365,7 +1369,7 @@ fn simulateKeySequence(editor: *Editor, sequence: []const u8) !void {
     }
 }
 
-test "count works with h,j,k,l,w,e,b in normal mode" {
+test "count works with h,j,k,l,w,e,b,x in normal mode" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
         .io = undefined,
@@ -1373,8 +1377,8 @@ test "count works with h,j,k,l,w,e,b in normal mode" {
     };
     defer editor.deinit();
     _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
-    const expected_selections = [_][]const u8{ "w", "e", "i", "e", "from ", "!", "Hello " };
-    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b" };
+    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
+    const expected_selections = [_][]const u8{ "w", "e", "i", "e", "from ", "!", "Hello ", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
     for (expected_selections, key_sequences) |expected, sequence| {
         try simulateKeySequence(&editor, sequence);
         const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
@@ -1383,7 +1387,7 @@ test "count works with h,j,k,l,w,e,b in normal mode" {
     }
 }
 
-test "count works with h,j,k,l,w,e,b in select mode" {
+test "count works with h,j,k,l,w,e,b,x in select mode" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
         .io = undefined,
@@ -1391,8 +1395,8 @@ test "count works with h,j,k,l,w,e,b in select mode" {
     };
     defer editor.deinit();
     _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
-    const expected_selections = [_][]const u8{ "Hello w", "He", "Hello world from Calliope!\nThis is cool!\nLi", "He", "Hello world from ", "Hello world from Calliope!", "H" };
-    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b" };
+    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
+    const expected_selections = [_][]const u8{ "Hello w", "He", "Hello world from Calliope!\nThis is cool!\nLi", "He", "Hello world from ", "Hello world from Calliope!", "H", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
     // enter select mode
     editor.mode = .select;
     for (expected_selections, key_sequences) |expected, sequence| {
