@@ -138,15 +138,13 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         self.moveTo(self.posRight(self.sel.head), false);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-        if (self.count.items.len == 0) {
-            self.moveVertical(1, false);
-        } else {
-            const num = try std.fmt.parseInt(isize, self.count.items, 10);
-            self.count.clearRetainingCapacity();
-            self.moveVertical(num, false);
-        }
+        const num = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        self.moveVertical(num, false);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
-        self.moveVertical(-1, false);
+        const num = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        self.moveVertical(-num, false);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1, false);
     } else if (key.matches('u', .{ .ctrl = true })) {
@@ -250,6 +248,13 @@ fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
     } else if (key.matches('s', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, extend);
     }
+}
+
+fn parseCount(self: *Editor) !isize {
+    if (self.count.items.len == 0) {
+        return 1;
+    }
+    return std.fmt.parseInt(isize, self.count.items, 10);
 }
 
 test "ge handles empty last lines and nonempty last lines" {
@@ -417,9 +422,13 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         self.moveTo(self.posRight(self.sel.head), true);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-        self.moveVertical(1, true);
+        const num = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        self.moveVertical(num, true);
     } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
-        self.moveVertical(-1, true);
+        const num = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        self.moveVertical(-num, true);
     } else if (key.matches('d', .{ .ctrl = true })) {
         self.halfPage(1, true);
     } else if (key.matches('u', .{ .ctrl = true })) {
@@ -496,6 +505,11 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         self.sel.collapse();
     } else if (key.matches('c', .{ .ctrl = true })) {
         self.should_quit = true;
+    }
+    // handle digits (append into `count` field)
+    else if (key.matchesAny(&.{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' }, .{})) {
+        const digit: u8 = @intCast(key.codepoint);
+        try self.count.append(self.alloc, digit);
     }
 }
 
