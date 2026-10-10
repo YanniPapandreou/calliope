@@ -1,7 +1,6 @@
 .{
     .name = .calliope,
     .version = "0.1.0",
-    // .fingerprint = 0x45dce410ef6f4d41, // Changing this has security and trust implications.
     .fingerprint = 0x2231b2b8926151fa,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
