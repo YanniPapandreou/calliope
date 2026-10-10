@@ -188,9 +188,13 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('y', .{})) {
         try self.yank();
     } else if (key.matches('p', .{})) {
-        try self.paste(.after);
+        const count = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        try self.paste(.after, count);
     } else if (key.matches('P', .{})) {
-        try self.paste(.before);
+        const count = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        try self.paste(.before, count);
     }
     // Entering insert mode
     else if (key.matches('i', .{})) {
@@ -231,6 +235,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
     // Misc
     else if (key.matches(vaxis.Key.escape, .{})) {
+        self.count.clearRetainingCapacity();
         self.sel.collapse();
     } else if (key.matches('c', .{ .ctrl = true })) {
         self.should_quit = true;
@@ -488,10 +493,14 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         try self.yank();
         self.mode = .normal;
     } else if (key.matches('p', .{})) {
-        try self.paste(.after);
+        const count = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        try self.paste(.after, count);
         self.mode = .normal;
     } else if (key.matches('P', .{})) {
-        try self.paste(.before);
+        const count = try self.parseCount();
+        self.count.clearRetainingCapacity();
+        try self.paste(.before, count);
         self.mode = .normal;
     }
     // Entering insert mode
@@ -947,28 +956,76 @@ fn yank(self: *Editor) !void {
     try self.setStatus("yanked {d} bytes", .{self.register.items.len});
 }
 
-fn paste(self: *Editor, where: enum { before, after }) !void {
+const Where = enum {
+    before,
+    after,
+};
+
+fn paste(self: *Editor, where: Where, count: usize) !void {
     if (self.register.items.len == 0) return;
+    std.debug.assert(count > 0);
     const target = switch (where) {
         .before => self.sel.min(),
         .after => self.posForwardOrEnd(self.sel.max()),
     };
-    const end = try self.buffer.insertText(target, self.register.items);
     if (self.mode == .select) {
-        self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
-        self.sel.head = posAfterInsertion(self.sel.head, target, end);
+        for (0..count) |_| {
+            const end = try self.buffer.insertText(target, self.register.items);
+            self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
+            self.sel.head = posAfterInsertion(self.sel.head, target, end);
+            self.goal_col = self.sel.head.col;
+        }
+    } else if (self.mode == .normal) {
+        self.sel.anchor = target;
+        var insert_at = target;
+        for (0..count) |_| {
+            insert_at = try self.buffer.insertText(insert_at, self.register.items);
+        }
+        self.sel.head = self.posLeftOnce(insert_at);
         self.goal_col = self.sel.head.col;
     } else {
-        self.moveTo(target, false);
+        unreachable;
     }
 }
 
+/// Map a pre-insertion position through text inserted at `start`, where `end`
+/// is the position just after the inserted text (as returned by insertText).
+/// Positions before `start` stay unchanged; `start` itself maps to `end`.
+/// Positions at or after `start` shift by the number of inserted rows. Those
+/// on the original insertion row keep their byte offset from `start`, now
+/// measured from `end`; positions on later rows keep their original column.
 fn posAfterInsertion(pos: Pos, start: Pos, end: Pos) Pos {
     if (Pos.lessThan(pos, start)) return pos;
     return .{
         .row = pos.row + end.row - start.row,
         .col = if (pos.row == start.row) end.col + pos.col - start.col else pos.col,
     };
+}
+
+// TODO: maybe move to a test helpers module?
+fn simulateKeySequence(editor: *Editor, sequence: []const u8) !void {
+    for (sequence) |key| {
+        try editor.handleKey(.{ .codepoint = key });
+    }
+}
+
+test "paste in normal mode moves selection to pasted text" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+        .sel = .{ .anchor = .{ .col = 0 }, .head = .{ .col = 5 } },
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello Calliope");
+    try editor.register.appendSlice(editor.alloc, "from ");
+    try simulateKeySequence(&editor, "p");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("from ", selected);
+    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
+    defer editor.alloc.free(actual_buffer_text);
+    try std.testing.expectEqualStrings("Hello from Calliope", actual_buffer_text);
 }
 
 test "paste in select mode preserves selected text and returns to normal" {
@@ -1363,12 +1420,6 @@ test "e from within a word includes the cursor and skips initial blank lines" {
     }
 }
 
-fn simulateKeySequence(editor: *Editor, sequence: []const u8) !void {
-    for (sequence) |key| {
-        try editor.handleKey(.{ .codepoint = key });
-    }
-}
-
 test "count works with h,j,k,l,w,e,b,x in normal mode" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
@@ -1405,4 +1456,117 @@ test "count works with h,j,k,l,w,e,b,x in select mode" {
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings(expected, selected);
     }
+}
+
+test "count works with paste (p)" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "const x = 42;");
+    try simulateKeySequence(&editor, "ey3p");
+    const expected_selection = "constconstconst";
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings(expected_selection, selected);
+    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
+    defer editor.alloc.free(actual_buffer_text);
+    try std.testing.expectEqualStrings("constconstconstconst x = 42;", actual_buffer_text);
+}
+
+test "count works with paste (p) in select mode and preserves original selection" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+            .mode = .select,
+            .sel = .{ .anchor = .{ .col = 6 }, .head = .{ .col = 11 } },
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "const Buffer = value;");
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        try editor.register.appendSlice(editor.alloc, "new");
+        const original = editor.sel;
+
+        try simulateKeySequence(&editor, "3p");
+
+        try std.testing.expectEqualDeep(original, editor.sel);
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings("Buffer", selected);
+        const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual_buffer_text);
+        try std.testing.expectEqualStrings("const Buffernewnewnew = value;", actual_buffer_text);
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
+    }
+}
+
+test "count works with paste (P)" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "const x = 42;");
+    try simulateKeySequence(&editor, "ey3P");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("constconstconst", selected);
+    try std.testing.expectEqualDeep(Pos{ .col = 0 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 14 }, editor.sel.head);
+    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
+    defer editor.alloc.free(actual_buffer_text);
+    try std.testing.expectEqualStrings("constconstconstconst x = 42;", actual_buffer_text);
+    try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
+}
+
+test "count works with paste (P) in select mode and preserves original selection" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+            .mode = .select,
+            .sel = .{ .anchor = .{ .col = 6 }, .head = .{ .col = 11 } },
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "const Buffer = value;");
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        try editor.register.appendSlice(editor.alloc, "new");
+        var expected_selection = editor.sel;
+        expected_selection.anchor.col += 9;
+        expected_selection.head.col += 9;
+
+        try simulateKeySequence(&editor, "3P");
+
+        try std.testing.expectEqualDeep(expected_selection, editor.sel);
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings("Buffer", selected);
+        const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual_buffer_text);
+        try std.testing.expectEqualStrings("const newnewnewBuffer = value;", actual_buffer_text);
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
+    }
+}
+
+test "escape key invalidates count" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "2");
+    try std.testing.expectEqual(1, editor.count.items.len);
+    try std.testing.expectEqual('2', editor.count.items[0]);
+    try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(0, editor.count.items.len);
 }
