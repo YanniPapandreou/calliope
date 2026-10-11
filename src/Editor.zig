@@ -1,22 +1,50 @@
 //! The editor: modal state machine, selection, drawing.
 
+// ---------------------------------------------------------------------------
+// Imports and module aliases
+// ---------------------------------------------------------------------------
+
+/// Standard library facilities used by the editor.
 const std = @import("std");
+
+/// Terminal input, windows, and cell styles.
 const vaxis = @import("vaxis");
 
+/// Owned text storage and file operations.
 const Buffer = @import("Buffer.zig");
+
+test {
+    _ = Buffer;
+}
+
+/// A row and byte-column position in the buffer.
 const Pos = Buffer.Pos;
 
+/// The editor state and operations defined by this module.
 const Editor = @This();
 
+// ---------------------------------------------------------------------------
+// Modes and selections
+// ---------------------------------------------------------------------------
+
+/// Primary editing modes and temporary goto or command modes.
 pub const Mode = enum {
+    /// Plain motions collapse the selection; changes act on selected text.
     normal,
+    /// Typed text is inserted at the selection head.
     insert,
+    /// Motions extend the selection from its anchor.
     select,
+    /// Temporary goto mode entered from normal mode.
     goto, // minor mode entered by pressing `g` in normal mode
+    /// Temporary goto mode that extends a select-mode range.
     goto_extend, // minor mode entered by pressing `g` in select mode
+    /// Command-line mode entered from normal mode.
     command, // entered with `:` in normal mode
+    /// Command-line mode entered from select mode.
     command_extend, // entered with `:` in select mode
 
+    /// Return the short mode label displayed in the status bar.
     pub fn label(self: Mode) []const u8 {
         return switch (self) {
             .normal => "NOR",
@@ -36,21 +64,27 @@ pub const Mode = enum {
 /// the selection is a single character wide (helix has no zero-width
 /// selections).
 pub const Selection = struct {
+    /// The fixed endpoint of the inclusive selection.
     anchor: Pos = .{},
+    /// The moving endpoint, where the cursor is drawn.
     head: Pos = .{},
 
+    /// Collapse the selection to its current head.
     pub fn collapse(self: *Selection) void {
         self.anchor = self.head;
     }
 
+    /// Return the earlier endpoint in buffer order.
     pub fn min(self: Selection) Pos {
         return if (Pos.lessThan(self.head, self.anchor)) self.head else self.anchor;
     }
 
+    /// Return the later endpoint in buffer order.
     pub fn max(self: Selection) Pos {
         return if (Pos.lessThan(self.head, self.anchor)) self.anchor else self.head;
     }
 
+    /// Report whether `pos` lies within the inclusive selection.
     pub fn contains(self: Selection, pos: Pos) bool {
         const lo = self.min();
         const hi = self.max();
@@ -59,10 +93,19 @@ pub const Selection = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Editor state
+// ---------------------------------------------------------------------------
+
+/// Allocator for the buffer and editor-owned lists.
 alloc: std.mem.Allocator,
+/// I/O context used to load and save files.
 io: std.Io,
+/// The text buffer being edited.
 buffer: Buffer,
+/// The active editing or temporary input mode.
 mode: Mode = .normal,
+/// The current inclusive selection and cursor position.
 sel: Selection = .{},
 /// The column we *want* to be in when moving vertically through short lines.
 goal_col: usize = 0,
@@ -70,6 +113,7 @@ goal_col: usize = 0,
 top: usize = 0,
 /// First buffer column visible in the text area (horizontal scroll offset).
 left: usize = 0,
+/// Whether the main loop should terminate.
 should_quit: bool = false,
 /// One-line message shown at the bottom of the screen.
 status: std.ArrayList(u8) = .empty,
@@ -77,9 +121,14 @@ status: std.ArrayList(u8) = .empty,
 cmd: std.ArrayList(u8) = .empty,
 /// The yank register used by `y` and `p`.
 register: std.ArrayList(u8) = .empty,
-/// Count array to store `count` digits in normal mode
+/// Pending decimal count digits for normal- and select-mode actions.
 count: std.ArrayList(u8) = .empty,
 
+// ---------------------------------------------------------------------------
+// Lifecycle and file access
+// ---------------------------------------------------------------------------
+
+/// Create an editor with an empty buffer using the supplied allocator and I/O.
 pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
     return .{
         .alloc = alloc,
@@ -88,6 +137,7 @@ pub fn init(alloc: std.mem.Allocator, io: std.Io) !Editor {
     };
 }
 
+/// Release the buffer and all editor-owned storage.
 pub fn deinit(self: *Editor) void {
     self.buffer.deinit();
     self.status.deinit(self.alloc);
@@ -97,6 +147,7 @@ pub fn deinit(self: *Editor) void {
     self.* = undefined;
 }
 
+/// Load a file, or remember its path for a new buffer, and report its status.
 pub fn open(self: *Editor, path: []const u8) !void {
     self.buffer.loadFile(self.io, path) catch |err| switch (err) {
         error.FileNotFound => {
@@ -110,6 +161,7 @@ pub fn open(self: *Editor, path: []const u8) !void {
     try self.setStatus("\"{s}\" {d} lines", .{ path, self.buffer.lineCount() });
 }
 
+/// Replace the message line with formatted text.
 pub fn setStatus(self: *Editor, comptime fmt: []const u8, args: anytype) !void {
     self.status.clearRetainingCapacity();
     try self.status.print(self.alloc, fmt, args);
@@ -119,6 +171,7 @@ pub fn setStatus(self: *Editor, comptime fmt: []const u8, args: anytype) !void {
 // Key handling
 // ---------------------------------------------------------------------------
 
+/// Dispatch a terminal key to the handler for the current mode.
 pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
     switch (self.mode) {
         .normal => try self.normalKey(key),
@@ -131,6 +184,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
+/// Handle normal-mode motions, changes, mode switches, and count digits.
 fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Movement: plain motions collapse the selection to the cursor.
     if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
@@ -233,192 +287,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
-fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
-    if (!extend) {
-        self.mode = .normal;
-    } else {
-        self.mode = .select;
-    }
-    if (key.matches('g', .{})) {
-        self.moveTo(.{ .row = 0, .col = 0 }, extend);
-    } else if (key.matches('e', .{})) {
-        const row = self.buffer.fileLineCount() - 1;
-        self.moveTo(.{ .row = row, .col = 0 }, extend);
-    } else if (key.matches('h', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, extend);
-    } else if (key.matches('l', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, extend);
-    } else if (key.matches('s', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, extend);
-    }
-}
-
-fn parseCount(self: *Editor) !usize {
-    defer self.count.clearRetainingCapacity();
-    if (self.count.items.len == 0) {
-        return 1;
-    }
-    const num = try std.fmt.parseInt(usize, self.count.items, 10);
-    // to avoid having to handle special case of 0
-    if (num == 0) return 1;
-    return num;
-}
-
-test "ge handles empty last lines and nonempty last lines" {
-    const cases = [_]struct { text: []const u8, expected: Pos }{
-        .{ .text = "", .expected = .{} },
-        .{ .text = "}\n", .expected = .{} },
-        .{ .text = "}\n\n", .expected = .{ .row = 1 } },
-        .{ .text = "alpha", .expected = .{} },
-        .{ .text = "alpha\nbeta", .expected = .{ .row = 1 } },
-        .{ .text = "alpha\nbeta\n", .expected = .{ .row = 1 } },
-    };
-    for (cases) |case| {
-        var editor: Editor = .{
-            .alloc = std.testing.allocator,
-            .io = undefined,
-            .buffer = try .init(std.testing.allocator),
-        };
-        defer editor.deinit();
-        _ = try editor.buffer.insertText(.{}, case.text);
-        editor.buffer.modified = false;
-        const line_count = editor.buffer.lineCount();
-        try editor.handleKey(.{ .codepoint = 'g' });
-        try editor.handleKey(.{ .codepoint = 'e' });
-        try std.testing.expectEqual(Mode.normal, editor.mode);
-        try std.testing.expectEqualDeep(case.expected, editor.sel.head);
-        try std.testing.expectEqualDeep(case.expected, editor.sel.anchor);
-        try std.testing.expect(!editor.buffer.modified);
-        try std.testing.expectEqual(line_count, editor.buffer.lineCount());
-    }
-}
-
-test "numeric count moves the requested number of lines" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "one\ntwo\nthree\nfour");
-
-    try editor.handleKey(.{ .codepoint = '2' });
-    try editor.handleKey(.{ .codepoint = 'j' });
-
-    try std.testing.expectEqual(@as(usize, 2), editor.sel.head.row);
-    try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
-}
-
-fn insertKey(self: *Editor, key: vaxis.Key) !void {
-    if (key.matches(vaxis.Key.escape, .{})) {
-        self.mode = .normal;
-    } else if (key.matches(vaxis.Key.enter, .{})) {
-        try self.insertBytes("\n");
-    } else if (key.matches(vaxis.Key.backspace, .{})) {
-        const head = self.sel.head;
-        const prev = self.posBackward(head) orelse return;
-        try self.buffer.deleteRange(prev, prev);
-        self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, head);
-        self.sel.head = prev;
-        self.goal_col = prev.col;
-    } else if (key.matches(vaxis.Key.tab, .{})) {
-        try self.insertBytes("    ");
-    } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
-        switch (key.codepoint) {
-            vaxis.Key.left => self.moveTo(self.posLeft(self.sel.head, 1), false),
-            vaxis.Key.right => self.moveTo(self.posRight(self.sel.head, 1), false),
-            vaxis.Key.up => self.moveVertical(-1, false),
-            vaxis.Key.down => self.moveVertical(1, false),
-            else => unreachable,
-        }
-    } else if (key.text) |text| {
-        try self.insertBytes(text);
-    }
-}
-
-fn insertBytes(self: *Editor, text: []const u8) !void {
-    const start = self.sel.head;
-    const end = try self.buffer.insertText(start, text);
-    self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
-    self.sel.head = end;
-    self.goal_col = end.col;
-}
-
-/// Map a position through deletion of the half-open range [start, end).
-fn posAfterDeletion(pos: Pos, start: Pos, end: Pos) Pos {
-    if (Pos.lessThan(pos, start)) return pos;
-    if (Pos.lessThan(pos, end)) return start;
-    return .{
-        .row = pos.row - (end.row - start.row),
-        .col = if (pos.row == end.row) start.col + pos.col - end.col else pos.col,
-    };
-}
-
-test "insert before a selection keeps original text selected through typing and escape" {
-    for ([_]bool{ false, true }) |reverse| {
-        var editor: Editor = .{
-            .alloc = std.testing.allocator,
-            .io = undefined,
-            .buffer = try .init(std.testing.allocator),
-            .mode = .select,
-            .sel = .{ .anchor = .{}, .head = .{ .col = 7 } },
-        };
-        defer editor.deinit();
-        _ = try editor.buffer.insertText(.{}, "const std = value;");
-        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
-        try editor.handleKey(.{ .codepoint = 'i' });
-        try editor.handleKey(.{ .codepoint = 'o', .text = "o" });
-        try editor.handleKey(.{ .codepoint = 'k', .text = "k" });
-        try std.testing.expectEqualStrings("okconst std = value;", editor.buffer.line(0));
-        try std.testing.expectEqualDeep(Pos{ .col = 2 }, editor.sel.head);
-        try std.testing.expectEqualDeep(Pos{ .col = 9 }, editor.sel.anchor);
-        const before_escape = editor.sel;
-        try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
-        try std.testing.expectEqual(Mode.normal, editor.mode);
-        try std.testing.expectEqualDeep(before_escape, editor.sel);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings("const st", selected);
-    }
-}
-
-test "insert tab newline and backspace preserve a multiline selection" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-        .mode = .select,
-        .sel = .{ .anchor = .{ .col = 2 }, .head = .{ .row = 1, .col = 1 } },
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "alpha\nbeta");
-    try editor.handleKey(.{ .codepoint = 'i' });
-    const original = editor.sel;
-    try editor.handleKey(.{ .codepoint = vaxis.Key.tab });
-    try editor.handleKey(.{ .codepoint = vaxis.Key.enter });
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("pha\nbe", selected);
-    // Delete the inserted newline, then the four inserted spaces.
-    for (0..5) |_| try editor.handleKey(.{ .codepoint = vaxis.Key.backspace });
-    try std.testing.expectEqualDeep(original, editor.sel);
-    try std.testing.expectEqualStrings("alpha", editor.buffer.line(0));
-    try std.testing.expectEqualStrings("beta", editor.buffer.line(1));
-}
-
-test "typing with a collapsed insert selection keeps it collapsed" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-        .mode = .insert,
-    };
-    defer editor.deinit();
-    try editor.insertBytes("hello\nworld");
-    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
-    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 5 }, editor.sel.head);
-}
-
+/// Handle select-mode keys, extending selections for motions.
 fn selectKey(self: *Editor, key: vaxis.Key) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
         self.mode = .normal;
@@ -522,6 +391,158 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
+test "i in select mode preserves the range with the cursor at its beginning" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+            .mode = .select,
+            .sel = .{ .anchor = .{ .col = 1 }, .head = .{ .row = 1, .col = 2 } },
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "alpha\nbeta");
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        const original = editor.sel;
+        try editor.handleKey(.{ .codepoint = 'i' });
+        try std.testing.expectEqual(Mode.insert, editor.mode);
+        try std.testing.expectEqualDeep(original.min(), editor.sel.head);
+        try std.testing.expectEqualDeep(original.max(), editor.sel.anchor);
+        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+    }
+}
+
+/// Handle inserted text, deletion, cursor movement, and leaving insert mode.
+fn insertKey(self: *Editor, key: vaxis.Key) !void {
+    if (key.matches(vaxis.Key.escape, .{})) {
+        self.mode = .normal;
+    } else if (key.matches(vaxis.Key.enter, .{})) {
+        try self.insertBytes("\n");
+    } else if (key.matches(vaxis.Key.backspace, .{})) {
+        const head = self.sel.head;
+        const prev = self.posBackward(head) orelse return;
+        try self.buffer.deleteRange(prev, prev);
+        self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, head);
+        self.sel.head = prev;
+        self.goal_col = prev.col;
+    } else if (key.matches(vaxis.Key.tab, .{})) {
+        try self.insertBytes("    ");
+    } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
+        switch (key.codepoint) {
+            vaxis.Key.left => self.moveTo(self.posLeft(self.sel.head, 1), false),
+            vaxis.Key.right => self.moveTo(self.posRight(self.sel.head, 1), false),
+            vaxis.Key.up => self.moveVertical(-1, false),
+            vaxis.Key.down => self.moveVertical(1, false),
+            else => unreachable,
+        }
+    } else if (key.text) |text| {
+        try self.insertBytes(text);
+    }
+}
+
+test "insert before a selection keeps original text selected through typing and escape" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+            .mode = .select,
+            .sel = .{ .anchor = .{}, .head = .{ .col = 7 } },
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "const std = value;");
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        try editor.handleKey(.{ .codepoint = 'i' });
+        try editor.handleKey(.{ .codepoint = 'o', .text = "o" });
+        try editor.handleKey(.{ .codepoint = 'k', .text = "k" });
+        try std.testing.expectEqualStrings("okconst std = value;", editor.buffer.line(0));
+        try std.testing.expectEqualDeep(Pos{ .col = 2 }, editor.sel.head);
+        try std.testing.expectEqualDeep(Pos{ .col = 9 }, editor.sel.anchor);
+        const before_escape = editor.sel;
+        try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqualDeep(before_escape, editor.sel);
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings("const st", selected);
+    }
+}
+
+test "insert tab newline and backspace preserve a multiline selection" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+        .mode = .select,
+        .sel = .{ .anchor = .{ .col = 2 }, .head = .{ .row = 1, .col = 1 } },
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "alpha\nbeta");
+    try editor.handleKey(.{ .codepoint = 'i' });
+    const original = editor.sel;
+    try editor.handleKey(.{ .codepoint = vaxis.Key.tab });
+    try editor.handleKey(.{ .codepoint = vaxis.Key.enter });
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("pha\nbe", selected);
+    // Delete the inserted newline, then the four inserted spaces.
+    for (0..5) |_| try editor.handleKey(.{ .codepoint = vaxis.Key.backspace });
+    try std.testing.expectEqualDeep(original, editor.sel);
+    try std.testing.expectEqualStrings("alpha", editor.buffer.line(0));
+    try std.testing.expectEqualStrings("beta", editor.buffer.line(1));
+}
+
+/// Handle a goto-mode key and return to normal or select mode.
+fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
+    if (!extend) {
+        self.mode = .normal;
+    } else {
+        self.mode = .select;
+    }
+    if (key.matches('g', .{})) {
+        self.moveTo(.{ .row = 0, .col = 0 }, extend);
+    } else if (key.matches('e', .{})) {
+        const row = self.buffer.fileLineCount() - 1;
+        self.moveTo(.{ .row = row, .col = 0 }, extend);
+    } else if (key.matches('h', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, extend);
+    } else if (key.matches('l', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, extend);
+    } else if (key.matches('s', .{})) {
+        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, extend);
+    }
+}
+
+test "ge handles empty last lines and nonempty last lines" {
+    const cases = [_]struct { text: []const u8, expected: Pos }{
+        .{ .text = "", .expected = .{} },
+        .{ .text = "}\n", .expected = .{} },
+        .{ .text = "}\n\n", .expected = .{ .row = 1 } },
+        .{ .text = "alpha", .expected = .{} },
+        .{ .text = "alpha\nbeta", .expected = .{ .row = 1 } },
+        .{ .text = "alpha\nbeta\n", .expected = .{ .row = 1 } },
+    };
+    for (cases) |case| {
+        var editor: Editor = .{
+            .alloc = std.testing.allocator,
+            .io = undefined,
+            .buffer = try .init(std.testing.allocator),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, case.text);
+        editor.buffer.modified = false;
+        const line_count = editor.buffer.lineCount();
+        try editor.handleKey(.{ .codepoint = 'g' });
+        try editor.handleKey(.{ .codepoint = 'e' });
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqualDeep(case.expected, editor.sel.head);
+        try std.testing.expectEqualDeep(case.expected, editor.sel.anchor);
+        try std.testing.expect(!editor.buffer.modified);
+        try std.testing.expectEqual(line_count, editor.buffer.lineCount());
+    }
+}
+
+/// Edit or execute the command line and restore the appropriate mode.
 fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
         self.mode = .normal;
@@ -540,6 +561,11 @@ fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Commands and mode transitions
+// ---------------------------------------------------------------------------
+
+/// Execute a file, quit, or line-number command from the command line.
 fn runCommand(self: *Editor, extend: bool) !void {
     self.status.clearRetainingCapacity();
     var it = std.mem.tokenizeScalar(u8, self.cmd.items, ' ');
@@ -581,39 +607,89 @@ fn runCommand(self: *Editor, extend: bool) !void {
     }
 }
 
+/// Enter normal mode and collapse the selection to its head.
 fn enterNormal(self: *Editor) void {
     self.mode = .normal;
     self.sel.collapse();
 }
 
+/// Enter insert mode and collapse the selection to its head.
 fn enterInsert(self: *Editor) void {
     self.mode = .insert;
     self.sel.collapse();
 }
 
-test "i in select mode preserves the range with the cursor at its beginning" {
-    for ([_]bool{ false, true }) |reverse| {
-        var editor: Editor = .{
-            .alloc = std.testing.allocator,
-            .io = undefined,
-            .buffer = try .init(std.testing.allocator),
-            .mode = .select,
-            .sel = .{ .anchor = .{ .col = 1 }, .head = .{ .row = 1, .col = 2 } },
-        };
-        defer editor.deinit();
-        _ = try editor.buffer.insertText(.{}, "alpha\nbeta");
-        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
-        const original = editor.sel;
-        try editor.handleKey(.{ .codepoint = 'i' });
-        try std.testing.expectEqual(Mode.insert, editor.mode);
-        try std.testing.expectEqualDeep(original.min(), editor.sel.head);
-        try std.testing.expectEqualDeep(original.max(), editor.sel.anchor);
-        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+// ---------------------------------------------------------------------------
+// Numeric counts
+// ---------------------------------------------------------------------------
+
+/// Consume the pending decimal count, treating an absent or zero count as one.
+fn parseCount(self: *Editor) !usize {
+    defer self.count.clearRetainingCapacity();
+    if (self.count.items.len == 0) {
+        return 1;
+    }
+    const num = try std.fmt.parseInt(usize, self.count.items, 10);
+    // to avoid having to handle special case of 0
+    if (num == 0) return 1;
+    return num;
+}
+
+test "count works with h,j,k,l,w,e,b,x in normal mode" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
+    const expected_selections = [_][]const u8{ "w", "e", "i", "e", "from ", "!", "Hello ", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
+    for (expected_selections, key_sequences) |expected, sequence| {
+        try simulateKeySequence(&editor, sequence);
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings(expected, selected);
     }
 }
 
+test "count works with h,j,k,l,w,e,b,x in select mode" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
+    const expected_selections = [_][]const u8{ "Hello w", "He", "Hello world from Calliope!\nThis is cool!\nLi", "He", "Hello world from ", "Hello world from Calliope!", "H", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
+    // enter select mode
+    editor.mode = .select;
+    for (expected_selections, key_sequences) |expected, sequence| {
+        try simulateKeySequence(&editor, sequence);
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings(expected, selected);
+    }
+}
+
+test "escape key invalidates count" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "2");
+    try std.testing.expectEqual(1, editor.count.items.len);
+    try std.testing.expectEqual('2', editor.count.items[0]);
+    try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(0, editor.count.items.len);
+}
+
 // ---------------------------------------------------------------------------
-// Movement
+// Cursor movement
 // ---------------------------------------------------------------------------
 
 /// Move the cursor (the selection head) to `pos`. When `extend` is false
@@ -648,12 +724,14 @@ test "motions dismiss status while ignored startup keys preserve it" {
     }
 }
 
+/// Step left by one byte or across a line boundary, stopping at buffer start.
 fn posLeftOnce(self: *Editor, pos: Pos) Pos {
     if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
     if (pos.row > 0) return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
     return pos;
 }
 
+/// Step left `count` times, stopping at buffer start.
 fn posLeft(self: *Editor, pos: Pos, count: usize) Pos {
     std.debug.assert(count > 0);
     var new_pos: Pos = pos;
@@ -661,6 +739,7 @@ fn posLeft(self: *Editor, pos: Pos, count: usize) Pos {
     return new_pos;
 }
 
+/// Step right by one byte or across a line boundary, stopping at buffer end.
 fn posRightOnce(self: *Editor, pos: Pos) Pos {
     if (pos.col < self.buffer.lineLen(pos.row)) {
         return .{ .row = pos.row, .col = pos.col + 1 };
@@ -671,6 +750,7 @@ fn posRightOnce(self: *Editor, pos: Pos) Pos {
     return pos;
 }
 
+/// Step right `count` times, stopping at buffer end.
 fn posRight(self: *Editor, pos: Pos, count: usize) Pos {
     std.debug.assert(count > 0);
     var new_pos: Pos = pos;
@@ -700,6 +780,32 @@ test "right motion reaches trailing empty line and stops at EOF" {
     }
 }
 
+/// Return the next byte position across line boundaries, or null at buffer end.
+fn posForward(self: *Editor, pos: Pos) ?Pos {
+    if (pos.col < self.buffer.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    if (pos.row + 1 < self.buffer.lineCount()) {
+        return .{ .row = pos.row + 1, .col = 0 };
+    }
+    return null;
+}
+
+/// Return the next position, retaining `pos` when already at buffer end.
+fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
+    return self.posForward(pos) orelse pos;
+}
+
+/// Return the previous byte position across line boundaries, or null at buffer start.
+fn posBackward(self: *Editor, pos: Pos) ?Pos {
+    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    if (pos.row > 0) {
+        return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
+    }
+    return null;
+}
+
+/// Move by a signed row offset while retaining the desired column.
 fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
     const head = self.sel.head;
     const row_i: isize = @as(isize, @intCast(head.row)) + delta;
@@ -711,6 +817,23 @@ fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
     self.goal_col = goal;
 }
 
+test "numeric count moves the requested number of lines" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "one\ntwo\nthree\nfour");
+
+    try editor.handleKey(.{ .codepoint = '2' });
+    try editor.handleKey(.{ .codepoint = 'j' });
+
+    try std.testing.expectEqual(@as(usize, 2), editor.sel.head.row);
+    try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
+}
+
+/// Move fifteen rows in the given direction, optionally extending the selection.
 fn halfPage(self: *Editor, sign: isize, extend: bool) void {
     // Roughly half a screen; the exact height lives in draw(), a plain
     // number keeps the key handler independent of the terminal size.
@@ -718,6 +841,7 @@ fn halfPage(self: *Editor, sign: isize, extend: bool) void {
     self.moveVertical(sign * jump, extend);
 }
 
+/// Find the first non-space byte in a line, or return zero for an all-space line.
 fn firstNonBlank(self: *Editor, row: usize) usize {
     const l = self.buffer.line(row);
     for (l, 0..) |ch, i| {
@@ -726,8 +850,21 @@ fn firstNonBlank(self: *Editor, row: usize) usize {
     return 0;
 }
 
-const CharClass = enum { space, word, punct };
+// ---------------------------------------------------------------------------
+// Word motions
+// ---------------------------------------------------------------------------
 
+/// Byte categories used to identify word-motion boundaries.
+const CharClass = enum {
+    /// A literal space or an implicit newline when classified by `classAt`.
+    space,
+    /// An ASCII alphanumeric byte or underscore.
+    word,
+    /// Any other byte.
+    punct,
+};
+
+/// Classify a space, ASCII word byte, or punctuation byte.
 fn classify(ch: u8) CharClass {
     if (ch == ' ') return .space;
     if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
@@ -742,30 +879,14 @@ fn classAt(self: *Editor, pos: Pos) CharClass {
     return classify(l[pos.col]);
 }
 
+/// Report whether a position is at its line's implicit newline.
 fn isNewline(self: *Editor, pos: Pos) bool {
     return pos.col == self.buffer.lineLen(pos.row);
 }
 
+/// Report a change in byte class or implicit-newline status between positions.
 fn wordBoundary(self: *Editor, a: Pos, b: Pos) bool {
     return self.classAt(a) != self.classAt(b) or self.isNewline(a) != self.isNewline(b);
-}
-
-fn posForward(self: *Editor, pos: Pos) ?Pos {
-    if (pos.col < self.buffer.lineLen(pos.row)) {
-        return .{ .row = pos.row, .col = pos.col + 1 };
-    }
-    if (pos.row + 1 < self.buffer.lineCount()) {
-        return .{ .row = pos.row + 1, .col = 0 };
-    }
-    return null;
-}
-
-fn posBackward(self: *Editor, pos: Pos) ?Pos {
-    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
-    if (pos.row > 0) {
-        return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
-    }
-    return null;
 }
 
 /// `w`: select to the next word start, stopping at newline boundaries.
@@ -802,430 +923,10 @@ fn wordForwardOnce(self: *Editor, extend: bool) void {
     self.goal_col = previous.col;
 }
 
+/// Repeat the `w` motion `count` times, optionally retaining the anchor.
 fn wordForward(self: *Editor, extend: bool, count: usize) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordForwardOnce(extend);
-}
-
-/// `e`: select to the next word end, skipping initial newline characters.
-fn wordEndOnce(self: *Editor, extend: bool) void {
-    self.status.clearRetainingCapacity();
-    var previous = self.sel.head;
-    var next = self.posForward(previous) orelse return;
-    var anchor = if (extend) self.sel.anchor else previous;
-
-    while (self.isNewline(next)) {
-        previous = next;
-        next = self.posForward(next) orelse return;
-        if (!extend) anchor = next;
-    }
-    if (self.isNewline(previous) and !extend) anchor = next;
-
-    const start = next;
-    while (true) {
-        const boundary = self.wordBoundary(previous, next) and
-            (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
-        if (boundary) {
-            if (Pos.eql(next, start)) {
-                // At a word end, leave the old endpoint behind and select
-                // the following whitespace through the next word's end.
-                if (!extend) anchor = next;
-            } else {
-                break;
-            }
-        }
-        previous = next;
-        next = self.posForward(next) orelse break;
-    }
-    self.sel = .{ .anchor = anchor, .head = previous };
-    self.goal_col = previous.col;
-}
-
-fn wordEnd(self: *Editor, extend: bool, count: usize) void {
-    std.debug.assert(count > 0);
-    for (0..count) |_| self.wordEndOnce(extend);
-}
-
-/// `b`: select to the previous word start, stopping at newline boundaries.
-fn wordBackwardOnce(self: *Editor, extend: bool) void {
-    self.status.clearRetainingCapacity();
-    var previous = self.sel.head;
-    var next = self.posBackward(previous) orelse return;
-    var anchor = if (extend) self.sel.anchor else previous;
-
-    // Cross initial newlines without including them in the new selection.
-    while (self.isNewline(next)) {
-        previous = next;
-        next = self.posBackward(next) orelse return;
-        if (!extend) anchor = next;
-    }
-    if (self.isNewline(previous) and !extend) anchor = next;
-
-    const start = next;
-    while (true) {
-        const boundary = self.wordBoundary(previous, next) and
-            (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
-        if (boundary) {
-            if (Pos.eql(next, start)) {
-                // The old cursor belongs to the selection we just left.
-                if (!extend) anchor = next;
-            } else {
-                break;
-            }
-        }
-        previous = next;
-        next = self.posBackward(next) orelse break;
-    }
-    self.sel = .{ .anchor = anchor, .head = previous };
-    self.goal_col = previous.col;
-}
-
-fn wordBackward(self: *Editor, extend: bool, count: usize) void {
-    std.debug.assert(count > 0);
-    for (0..count) |_| self.wordBackwardOnce(extend);
-}
-
-/// `x`: select the whole current line; press again to extend downwards.
-fn selectLineOnce(self: *Editor) void {
-    self.status.clearRetainingCapacity();
-    const lo = self.sel.min();
-    var hi = self.sel.max();
-    const full_line = self.sel.anchor.col == 0 and
-        lo.row == self.sel.anchor.row and
-        hi.col >= self.buffer.lineLen(hi.row);
-    if (full_line and hi.row + 1 < self.buffer.lineCount()) {
-        hi.row += 1;
-    }
-    self.sel.anchor = .{ .row = lo.row, .col = 0 };
-    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
-    self.goal_col = self.sel.head.col;
-}
-
-fn selectLine(self: *Editor, count: usize) void {
-    std.debug.assert(count > 0);
-    for (0..count) |_| self.selectLineOnce();
-}
-
-// ---------------------------------------------------------------------------
-// Changes
-// ---------------------------------------------------------------------------
-
-fn deleteSelection(self: *Editor, yank_first: bool) !void {
-    if (yank_first) try self.yankQuiet();
-    const start = self.sel.min();
-    try self.buffer.deleteRange(start, self.sel.max());
-    self.moveTo(start, false);
-}
-
-fn yankQuiet(self: *Editor) !void {
-    const text = try self.buffer.copyRange(self.sel.min(), self.sel.max(), self.alloc);
-    defer self.alloc.free(text);
-    self.register.clearRetainingCapacity();
-    try self.register.appendSlice(self.alloc, text);
-}
-
-fn yank(self: *Editor) !void {
-    try self.yankQuiet();
-    try self.setStatus("yanked {d} bytes", .{self.register.items.len});
-}
-
-const Where = enum {
-    before,
-    after,
-};
-
-fn paste(self: *Editor, where: Where, count: usize) !void {
-    if (self.register.items.len == 0) return;
-    std.debug.assert(count > 0);
-    const target = switch (where) {
-        .before => self.sel.min(),
-        .after => self.posForwardOrEnd(self.sel.max()),
-    };
-    if (self.mode == .select) {
-        for (0..count) |_| {
-            const end = try self.buffer.insertText(target, self.register.items);
-            self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
-            self.sel.head = posAfterInsertion(self.sel.head, target, end);
-            self.goal_col = self.sel.head.col;
-        }
-    } else if (self.mode == .normal) {
-        self.sel.anchor = target;
-        var insert_at = target;
-        for (0..count) |_| {
-            insert_at = try self.buffer.insertText(insert_at, self.register.items);
-        }
-        self.sel.head = self.posLeftOnce(insert_at);
-        self.goal_col = self.sel.head.col;
-    } else {
-        unreachable;
-    }
-}
-
-/// Map a pre-insertion position through text inserted at `start`, where `end`
-/// is the position just after the inserted text (as returned by insertText).
-/// Positions before `start` stay unchanged; `start` itself maps to `end`.
-/// Positions at or after `start` shift by the number of inserted rows. Those
-/// on the original insertion row keep their byte offset from `start`, now
-/// measured from `end`; positions on later rows keep their original column.
-fn posAfterInsertion(pos: Pos, start: Pos, end: Pos) Pos {
-    if (Pos.lessThan(pos, start)) return pos;
-    return .{
-        .row = pos.row + end.row - start.row,
-        .col = if (pos.row == start.row) end.col + pos.col - start.col else pos.col,
-    };
-}
-
-fn openBelow(self: *Editor, count: usize) !void {
-    std.debug.assert(count > 0);
-    for (0..count) |_| {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
-        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
-    }
-    self.enterInsert();
-}
-
-fn openAbove(self: *Editor, count: usize) !void {
-    std.debug.assert(count > 0);
-    for (0..count) |_| {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = 0 });
-        self.moveTo(.{ .row = row, .col = 0 }, false);
-    }
-    self.enterInsert();
-}
-
-// TODO: maybe move to a test helpers module?
-fn simulateKeySequence(editor: *Editor, sequence: []const u8) !void {
-    for (sequence) |key| {
-        try editor.handleKey(.{ .codepoint = key });
-    }
-}
-
-test "paste in normal mode moves selection to pasted text" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-        .sel = .{ .anchor = .{ .col = 0 }, .head = .{ .col = 5 } },
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello Calliope");
-    try editor.register.appendSlice(editor.alloc, "from ");
-    try simulateKeySequence(&editor, "p");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("from ", selected);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("Hello from Calliope", actual_buffer_text);
-}
-
-test "paste in select mode preserves selected text and returns to normal" {
-    for ([_]u21{ 'p', 'P' }) |key| {
-        for ([_]bool{ false, true }) |reverse| {
-            var editor: Editor = .{
-                .alloc = std.testing.allocator,
-                .io = undefined,
-                .buffer = try .init(std.testing.allocator),
-                .mode = .select,
-                .sel = .{ .anchor = .{ .col = 6 }, .head = .{ .col = 11 } },
-            };
-            defer editor.deinit();
-            _ = try editor.buffer.insertText(.{}, "const Buffer = value;");
-            if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
-            try editor.register.appendSlice(editor.alloc, "new\ntext");
-            const original = editor.sel;
-            try editor.handleKey(.{ .codepoint = key });
-            try std.testing.expectEqual(Mode.normal, editor.mode);
-            const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-            defer editor.alloc.free(selected);
-            try std.testing.expectEqualStrings("Buffer", selected);
-            try std.testing.expectEqual(reverse, Pos.lessThan(editor.sel.head, editor.sel.anchor));
-            if (key == 'p') try std.testing.expectEqualDeep(original, editor.sel);
-            try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
-        }
-    }
-}
-
-fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
-    return self.posForward(pos) orelse pos;
-}
-
-// ---------------------------------------------------------------------------
-// Drawing
-// ---------------------------------------------------------------------------
-
-const selection_style: vaxis.Style = .{ .reverse = true };
-
-pub fn draw(self: *Editor, win: vaxis.Window) void {
-    win.clear();
-    if (win.height < 3 or win.width < 8) return;
-
-    const text_height: usize = win.height - 2;
-
-    // Gutter: line numbers, right aligned, plus one space of padding.
-    const digits = numDigits(self.buffer.fileLineCount());
-    const gutter: usize = digits + 2;
-    const text_width: usize = win.width - gutter;
-
-    self.scrollToCursor(text_width, text_height);
-
-    var screen_row: usize = 0;
-    while (screen_row < text_height) : (screen_row += 1) {
-        const row = self.top + screen_row;
-        if (row >= self.buffer.lineCount()) break;
-        self.drawLine(win, row, @intCast(screen_row), gutter, digits);
-    }
-
-    self.drawStatusLine(win);
-    self.drawMessageLine(win);
-
-    // Place the terminal cursor on the selection head.
-    if (self.mode == .command or self.mode == .command_extend) {
-        win.showCursor(@intCast(@min(self.cmd.items.len + 1, win.width - 1)), win.height - 1);
-        win.setCursorShape(.beam);
-    } else {
-        const head = self.sel.head;
-        if (head.row >= self.top and head.row - self.top < text_height and head.col >= self.left) {
-            const cx = gutter + head.col - self.left;
-            if (cx < win.width) {
-                win.showCursor(@intCast(cx), @intCast(head.row - self.top));
-            }
-        }
-        win.setCursorShape(if (self.mode == .insert) .beam else .block);
-    }
-}
-
-fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize, digits: usize) void {
-    // Line number.
-    var num_buf: [32]u8 = undefined;
-    const ghost = row >= self.buffer.fileLineCount();
-    const num = if (ghost) "~" else std.fmt.bufPrint(&num_buf, "{d}", .{row + 1}) catch unreachable;
-    const num_style: vaxis.Style = if (!ghost and row == self.sel.head.row)
-        .{ .fg = .{ .index = 15 } }
-    else
-        .{ .fg = .{ .index = 8 }, .dim = true };
-    var x: usize = 1 + digits - num.len;
-    for (num, 0..) |ch, i| {
-        win.writeCell(@intCast(x + i), y, .{
-            .char = .{ .grapheme = charGrapheme(ch), .width = 1 },
-            .style = num_style,
-        });
-    }
-
-    // The text itself, one cell per byte (we assume ASCII).
-    const l = self.buffer.line(row);
-    const show_sel = !Pos.eql(self.sel.anchor, self.sel.head);
-    var col = self.left;
-    x = gutter;
-    while (col <= l.len and x < win.width) : ({
-        col += 1;
-        x += 1;
-    }) {
-        const selected = show_sel and self.sel.contains(.{ .row = row, .col = col });
-        if (col == l.len) {
-            // The implicit newline: draw a selected blank so line-wise
-            // selections are visible past the last character.
-            if (selected) {
-                win.writeCell(@intCast(x), y, .{
-                    .char = .{ .grapheme = " ", .width = 1 },
-                    .style = selection_style,
-                });
-            }
-            break;
-        }
-        win.writeCell(@intCast(x), y, .{
-            .char = .{ .grapheme = charGrapheme(l[col]), .width = 1 },
-            .style = if (selected) selection_style else .{},
-        });
-    }
-}
-
-fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
-    const y: u16 = win.height - 2;
-    const bar_style: vaxis.Style = .{ .bg = .{ .index = 8 }, .fg = .{ .index = 15 } };
-
-    var x: u16 = 0;
-    while (x < win.width) : (x += 1) {
-        win.writeCell(x, y, .{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = bar_style,
-        });
-    }
-
-    var buf: [256]u8 = undefined;
-    const left_text = std.fmt.bufPrint(&buf, " {s}  {s}{s}", .{
-        self.mode.label(),
-        self.buffer.path orelse "[scratch]",
-        if (self.buffer.modified) " [+]" else "",
-    }) catch return;
-    writeText(win, 0, y, left_text, bar_style);
-
-    var rbuf: [64]u8 = undefined;
-    const right_text = std.fmt.bufPrint(&rbuf, "{d}:{d} ", .{
-        self.sel.head.row + 1,
-        self.sel.head.col + 1,
-    }) catch return;
-    if (right_text.len < win.width) {
-        writeText(win, @intCast(win.width - right_text.len), y, right_text, bar_style);
-    }
-}
-
-fn drawMessageLine(self: *Editor, win: vaxis.Window) void {
-    const y: u16 = win.height - 1;
-    if (self.mode == .command or self.mode == .command_extend) {
-        var buf: [256]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, ":{s}", .{self.cmd.items}) catch return;
-        writeText(win, 0, y, text, .{});
-    } else {
-        writeText(win, 0, y, self.status.items, .{});
-    }
-}
-
-fn writeText(win: vaxis.Window, x_start: u16, y: u16, text: []const u8, style: vaxis.Style) void {
-    var x = x_start;
-    for (text) |ch| {
-        if (x >= win.width) break;
-        win.writeCell(x, y, .{
-            .char = .{ .grapheme = charGrapheme(ch), .width = 1 },
-            .style = style,
-        });
-        x += 1;
-    }
-}
-
-/// vaxis cells hold a *grapheme* (a string), not a byte. Cells don't own
-/// their graphemes, so we index into a static table of all 128 ASCII
-/// characters to get a stable one-byte slice.
-const ascii_table: [128]u8 = blk: {
-    var table: [128]u8 = undefined;
-    for (&table, 0..) |*ch, i| ch.* = i;
-    break :blk table;
-};
-
-fn charGrapheme(ch: u8) []const u8 {
-    if (ch < 128) return ascii_table[ch .. ch + 1];
-    return "?";
-}
-
-fn scrollToCursor(self: *Editor, text_width: usize, text_height: usize) void {
-    const head = self.sel.head;
-    if (head.row < self.top) self.top = head.row;
-    if (head.row >= self.top + text_height) self.top = head.row - text_height + 1;
-    if (head.col < self.left) self.left = head.col;
-    if (head.col >= self.left + text_width) self.left = head.col - text_width + 1;
-}
-
-fn numDigits(n: usize) usize {
-    var digits: usize = 1;
-    var value = n;
-    while (value >= 10) : (value /= 10) digits += 1;
-    return digits;
-}
-
-test {
-    _ = Buffer;
 }
 
 test "repeated w does not select the previous trailing space" {
@@ -1288,6 +989,87 @@ test "repeated w in select mode selects multiple words" {
     try std.testing.expectEqualStrings(expected, selected);
 }
 
+/// `e`: select to the next word end, skipping initial newline characters.
+fn wordEndOnce(self: *Editor, extend: bool) void {
+    self.status.clearRetainingCapacity();
+    var previous = self.sel.head;
+    var next = self.posForward(previous) orelse return;
+    var anchor = if (extend) self.sel.anchor else previous;
+
+    while (self.isNewline(next)) {
+        previous = next;
+        next = self.posForward(next) orelse return;
+        if (!extend) anchor = next;
+    }
+    if (self.isNewline(previous) and !extend) anchor = next;
+
+    const start = next;
+    while (true) {
+        const boundary = self.wordBoundary(previous, next) and
+            (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
+        if (boundary) {
+            if (Pos.eql(next, start)) {
+                // At a word end, leave the old endpoint behind and select
+                // the following whitespace through the next word's end.
+                if (!extend) anchor = next;
+            } else {
+                break;
+            }
+        }
+        previous = next;
+        next = self.posForward(next) orelse break;
+    }
+    self.sel = .{ .anchor = anchor, .head = previous };
+    self.goal_col = previous.col;
+}
+
+/// Repeat the `e` motion `count` times, optionally retaining the anchor.
+fn wordEnd(self: *Editor, extend: bool, count: usize) void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| self.wordEndOnce(extend);
+}
+
+test "e selects successive word ends as in the recording" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
+
+    const expected = [_][]const u8{
+        "pub",        " const", " Mode",      " =",     " enum",      " {",
+        "    normal", ",",      "    insert", ",",      "    select", ",",
+        "    goto",   ",",      " //",        " minor", " mode",
+    };
+    for (expected) |word| {
+        try editor.handleKey(.{ .codepoint = 'e' });
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings(word, selected);
+        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+    }
+}
+
+test "e from within a word includes the cursor and skips initial blank lines" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "alpha\n\n    beta ");
+    editor.moveTo(.{ .col = 2 }, false);
+    const expected = [_][]const u8{ "pha", "    beta" };
+    for (expected) |word| {
+        editor.wordEnd(false, 1);
+        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+        defer editor.alloc.free(selected);
+        try std.testing.expectEqualStrings(word, selected);
+    }
+}
+
 test "repeated e in select mode selects multiple words" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
@@ -1304,6 +1086,46 @@ test "repeated e in select mode selects multiple words" {
     const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
     defer editor.alloc.free(selected);
     try std.testing.expectEqualStrings(expected, selected);
+}
+
+/// `b`: select to the previous word start, stopping at newline boundaries.
+fn wordBackwardOnce(self: *Editor, extend: bool) void {
+    self.status.clearRetainingCapacity();
+    var previous = self.sel.head;
+    var next = self.posBackward(previous) orelse return;
+    var anchor = if (extend) self.sel.anchor else previous;
+
+    // Cross initial newlines without including them in the new selection.
+    while (self.isNewline(next)) {
+        previous = next;
+        next = self.posBackward(next) orelse return;
+        if (!extend) anchor = next;
+    }
+    if (self.isNewline(previous) and !extend) anchor = next;
+
+    const start = next;
+    while (true) {
+        const boundary = self.wordBoundary(previous, next) and
+            (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
+        if (boundary) {
+            if (Pos.eql(next, start)) {
+                // The old cursor belongs to the selection we just left.
+                if (!extend) anchor = next;
+            } else {
+                break;
+            }
+        }
+        previous = next;
+        next = self.posBackward(next) orelse break;
+    }
+    self.sel = .{ .anchor = anchor, .head = previous };
+    self.goal_col = previous.col;
+}
+
+/// Repeat the `b` motion `count` times, optionally retaining the anchor.
+fn wordBackward(self: *Editor, extend: bool, count: usize) void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| self.wordBackwardOnce(extend);
 }
 
 test "b separates words indentation and punctuation as in the recording" {
@@ -1372,82 +1194,187 @@ test "repeated b in select mode after w undoes selections" {
     try std.testing.expectEqualStrings(expected, selected);
 }
 
-test "e selects successive word ends as in the recording" {
+// ---------------------------------------------------------------------------
+// Line selections
+// ---------------------------------------------------------------------------
+
+/// `x`: select the whole current line; press again to extend downwards.
+fn selectLineOnce(self: *Editor) void {
+    self.status.clearRetainingCapacity();
+    const lo = self.sel.min();
+    var hi = self.sel.max();
+    const full_line = self.sel.anchor.col == 0 and
+        lo.row == self.sel.anchor.row and
+        hi.col >= self.buffer.lineLen(hi.row);
+    if (full_line and hi.row + 1 < self.buffer.lineCount()) {
+        hi.row += 1;
+    }
+    self.sel.anchor = .{ .row = lo.row, .col = 0 };
+    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
+    self.goal_col = self.sel.head.col;
+}
+
+/// Repeat whole-line selection `count` times.
+fn selectLine(self: *Editor, count: usize) void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| self.selectLineOnce();
+}
+
+// ---------------------------------------------------------------------------
+// Text changes and selection remapping
+// ---------------------------------------------------------------------------
+
+/// Insert text at the head and shift selection endpoints to preserve selected text.
+fn insertBytes(self: *Editor, text: []const u8) !void {
+    const start = self.sel.head;
+    const end = try self.buffer.insertText(start, text);
+    self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
+    self.sel.head = end;
+    self.goal_col = end.col;
+}
+
+test "typing with a collapsed insert selection keeps it collapsed" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
         .io = undefined,
         .buffer = try .init(std.testing.allocator),
+        .mode = .insert,
     };
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
+    try editor.insertBytes("hello\nworld");
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 5 }, editor.sel.head);
+}
 
-    const expected = [_][]const u8{
-        "pub",        " const", " Mode",      " =",     " enum",      " {",
-        "    normal", ",",      "    insert", ",",      "    select", ",",
-        "    goto",   ",",      " //",        " minor", " mode",
+/// Delete the inclusive selection, optionally yanking it first, then collapse it.
+fn deleteSelection(self: *Editor, yank_first: bool) !void {
+    if (yank_first) try self.yankQuiet();
+    const start = self.sel.min();
+    try self.buffer.deleteRange(start, self.sel.max());
+    self.moveTo(start, false);
+}
+
+/// Map a pre-insertion position through text inserted at `start`, where `end`
+/// is the position just after the inserted text (as returned by insertText).
+/// Positions before `start` stay unchanged; `start` itself maps to `end`.
+/// Positions at or after `start` shift by the number of inserted rows. Those
+/// on the original insertion row keep their byte offset from `start`, now
+/// measured from `end`; positions on later rows keep their original column.
+fn posAfterInsertion(pos: Pos, start: Pos, end: Pos) Pos {
+    if (Pos.lessThan(pos, start)) return pos;
+    return .{
+        .row = pos.row + end.row - start.row,
+        .col = if (pos.row == start.row) end.col + pos.col - start.col else pos.col,
     };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'e' });
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
-        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+}
+
+/// Map a position through deletion of the half-open range [start, end).
+fn posAfterDeletion(pos: Pos, start: Pos, end: Pos) Pos {
+    if (Pos.lessThan(pos, start)) return pos;
+    if (Pos.lessThan(pos, end)) return start;
+    return .{
+        .row = pos.row - (end.row - start.row),
+        .col = if (pos.row == end.row) start.col + pos.col - end.col else pos.col,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Yank and paste
+// ---------------------------------------------------------------------------
+
+/// Copy the selected text into the yank register without setting a status message.
+fn yankQuiet(self: *Editor) !void {
+    const text = try self.buffer.copyRange(self.sel.min(), self.sel.max(), self.alloc);
+    defer self.alloc.free(text);
+    self.register.clearRetainingCapacity();
+    try self.register.appendSlice(self.alloc, text);
+}
+
+/// Copy the selection into the yank register and report its byte count.
+fn yank(self: *Editor) !void {
+    try self.yankQuiet();
+    try self.setStatus("yanked {d} bytes", .{self.register.items.len});
+}
+
+/// The side of the selection at which pasted text is inserted.
+const Where = enum {
+    /// Insert at the beginning of the selection.
+    before,
+    /// Insert immediately after the end of the selection.
+    after,
+};
+
+/// Insert the register `count` times, selecting pasted text or preserving a select-mode range.
+fn paste(self: *Editor, where: Where, count: usize) !void {
+    if (self.register.items.len == 0) return;
+    std.debug.assert(count > 0);
+    const target = switch (where) {
+        .before => self.sel.min(),
+        .after => self.posForwardOrEnd(self.sel.max()),
+    };
+    if (self.mode == .select) {
+        for (0..count) |_| {
+            const end = try self.buffer.insertText(target, self.register.items);
+            self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
+            self.sel.head = posAfterInsertion(self.sel.head, target, end);
+            self.goal_col = self.sel.head.col;
+        }
+    } else if (self.mode == .normal) {
+        self.sel.anchor = target;
+        var insert_at = target;
+        for (0..count) |_| {
+            insert_at = try self.buffer.insertText(insert_at, self.register.items);
+        }
+        self.sel.head = self.posLeftOnce(insert_at);
+        self.goal_col = self.sel.head.col;
+    } else {
+        unreachable;
     }
 }
 
-test "e from within a word includes the cursor and skips initial blank lines" {
+test "paste in normal mode moves selection to pasted text" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
         .io = undefined,
         .buffer = try .init(std.testing.allocator),
+        .sel = .{ .anchor = .{ .col = 0 }, .head = .{ .col = 5 } },
     };
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "alpha\n\n    beta ");
-    editor.moveTo(.{ .col = 2 }, false);
-    const expected = [_][]const u8{ "pha", "    beta" };
-    for (expected) |word| {
-        editor.wordEnd(false, 1);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
-    }
+    _ = try editor.buffer.insertText(.{}, "Hello Calliope");
+    try editor.register.appendSlice(editor.alloc, "from ");
+    try simulateKeySequence(&editor, "p");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("from ", selected);
+    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
+    defer editor.alloc.free(actual_buffer_text);
+    try std.testing.expectEqualStrings("Hello from Calliope", actual_buffer_text);
 }
 
-test "count works with h,j,k,l,w,e,b,x in normal mode" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
-    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
-    const expected_selections = [_][]const u8{ "w", "e", "i", "e", "from ", "!", "Hello ", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
-    for (expected_selections, key_sequences) |expected, sequence| {
-        try simulateKeySequence(&editor, sequence);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(expected, selected);
-    }
-}
-
-test "count works with h,j,k,l,w,e,b,x in select mode" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
-    const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
-    const expected_selections = [_][]const u8{ "Hello w", "He", "Hello world from Calliope!\nThis is cool!\nLi", "He", "Hello world from ", "Hello world from Calliope!", "H", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
-    // enter select mode
-    editor.mode = .select;
-    for (expected_selections, key_sequences) |expected, sequence| {
-        try simulateKeySequence(&editor, sequence);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(expected, selected);
+test "paste in select mode preserves selected text and returns to normal" {
+    for ([_]u21{ 'p', 'P' }) |key| {
+        for ([_]bool{ false, true }) |reverse| {
+            var editor: Editor = .{
+                .alloc = std.testing.allocator,
+                .io = undefined,
+                .buffer = try .init(std.testing.allocator),
+                .mode = .select,
+                .sel = .{ .anchor = .{ .col = 6 }, .head = .{ .col = 11 } },
+            };
+            defer editor.deinit();
+            _ = try editor.buffer.insertText(.{}, "const Buffer = value;");
+            if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+            try editor.register.appendSlice(editor.alloc, "new\ntext");
+            const original = editor.sel;
+            try editor.handleKey(.{ .codepoint = key });
+            try std.testing.expectEqual(Mode.normal, editor.mode);
+            const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+            defer editor.alloc.free(selected);
+            try std.testing.expectEqualStrings("Buffer", selected);
+            try std.testing.expectEqual(reverse, Pos.lessThan(editor.sel.head, editor.sel.anchor));
+            if (key == 'p') try std.testing.expectEqualDeep(original, editor.sel);
+            try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+        }
     }
 }
 
@@ -1549,19 +1476,19 @@ test "count works with paste (P) in select mode and preserves original selection
     }
 }
 
-test "escape key invalidates count" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
-    try simulateKeySequence(&editor, "2");
-    try std.testing.expectEqual(1, editor.count.items.len);
-    try std.testing.expectEqual('2', editor.count.items[0]);
-    try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
-    try std.testing.expectEqual(0, editor.count.items.len);
+// ---------------------------------------------------------------------------
+// Opening lines
+// ---------------------------------------------------------------------------
+
+/// Open `count` empty lines below the cursor and enter insert mode.
+fn openBelow(self: *Editor, count: usize) !void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| {
+        const row = self.sel.head.row;
+        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
+        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
+    }
+    self.enterInsert();
 }
 
 test "o opens a new line below" {
@@ -1585,27 +1512,6 @@ test "o opens a new line below" {
     }
 }
 
-test "O opens a new line above" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
-    try simulateKeySequence(&editor, "O");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("\n", selected);
-    try std.testing.expectEqual(2, editor.buffer.lineCount());
-    const expected_lines = [_][]const u8{ "", "Hello from Calliope!" };
-    for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
-    }
-}
-
 test "count with o opens several new lines below" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
@@ -1620,6 +1526,38 @@ test "count with o opens several new lines below" {
     try std.testing.expectEqualStrings("\n", selected);
     try std.testing.expectEqual(4, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "Hello from Calliope!", "", "", "" };
+    for (expected_lines, 0..) |expected, i| {
+        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
+        defer editor.alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+/// Open `count` empty lines above the cursor and enter insert mode.
+fn openAbove(self: *Editor, count: usize) !void {
+    std.debug.assert(count > 0);
+    for (0..count) |_| {
+        const row = self.sel.head.row;
+        try self.buffer.splitLine(.{ .row = row, .col = 0 });
+        self.moveTo(.{ .row = row, .col = 0 }, false);
+    }
+    self.enterInsert();
+}
+
+test "O opens a new line above" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
+    try simulateKeySequence(&editor, "O");
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings("\n", selected);
+    try std.testing.expectEqual(2, editor.buffer.lineCount());
+    const expected_lines = [_][]const u8{ "", "Hello from Calliope!" };
     for (expected_lines, 0..) |expected, i| {
         const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
         defer editor.alloc.free(actual);
@@ -1653,4 +1591,197 @@ test "count bigger than 1 with o/O creates several cursors/selections" {
     // make sure o/O with count > 1 creates multiple selections/cursors
     // on each line
     return error.SkipZigTest;
+}
+
+// ---------------------------------------------------------------------------
+// Drawing and scrolling
+// ---------------------------------------------------------------------------
+
+/// Reverse-video style used to highlight selected text.
+const selection_style: vaxis.Style = .{ .reverse = true };
+
+/// Render the visible buffer, cursor, status bar, and message or command line.
+pub fn draw(self: *Editor, win: vaxis.Window) void {
+    win.clear();
+    if (win.height < 3 or win.width < 8) return;
+
+    const text_height: usize = win.height - 2;
+
+    // Gutter: line numbers, right aligned, plus one space of padding.
+    const digits = numDigits(self.buffer.fileLineCount());
+    const gutter: usize = digits + 2;
+    const text_width: usize = win.width - gutter;
+
+    self.scrollToCursor(text_width, text_height);
+
+    var screen_row: usize = 0;
+    while (screen_row < text_height) : (screen_row += 1) {
+        const row = self.top + screen_row;
+        if (row >= self.buffer.lineCount()) break;
+        self.drawLine(win, row, @intCast(screen_row), gutter, digits);
+    }
+
+    self.drawStatusLine(win);
+    self.drawMessageLine(win);
+
+    // Place the terminal cursor on the selection head.
+    if (self.mode == .command or self.mode == .command_extend) {
+        win.showCursor(@intCast(@min(self.cmd.items.len + 1, win.width - 1)), win.height - 1);
+        win.setCursorShape(.beam);
+    } else {
+        const head = self.sel.head;
+        if (head.row >= self.top and head.row - self.top < text_height and head.col >= self.left) {
+            const cx = gutter + head.col - self.left;
+            if (cx < win.width) {
+                win.showCursor(@intCast(cx), @intCast(head.row - self.top));
+            }
+        }
+        win.setCursorShape(if (self.mode == .insert) .beam else .block);
+    }
+}
+
+/// Adjust both scroll offsets to keep the cursor within the text viewport.
+fn scrollToCursor(self: *Editor, text_width: usize, text_height: usize) void {
+    const head = self.sel.head;
+    if (head.row < self.top) self.top = head.row;
+    if (head.row >= self.top + text_height) self.top = head.row - text_height + 1;
+    if (head.col < self.left) self.left = head.col;
+    if (head.col >= self.left + text_width) self.left = head.col - text_width + 1;
+}
+
+/// Render a buffer row with its gutter and visible selection highlight.
+fn drawLine(self: *Editor, win: vaxis.Window, row: usize, y: u16, gutter: usize, digits: usize) void {
+    // Line number.
+    var num_buf: [32]u8 = undefined;
+    const ghost = row >= self.buffer.fileLineCount();
+    const num = if (ghost) "~" else std.fmt.bufPrint(&num_buf, "{d}", .{row + 1}) catch unreachable;
+    const num_style: vaxis.Style = if (!ghost and row == self.sel.head.row)
+        .{ .fg = .{ .index = 15 } }
+    else
+        .{ .fg = .{ .index = 8 }, .dim = true };
+    var x: usize = 1 + digits - num.len;
+    for (num, 0..) |ch, i| {
+        win.writeCell(@intCast(x + i), y, .{
+            .char = .{ .grapheme = charGrapheme(ch), .width = 1 },
+            .style = num_style,
+        });
+    }
+
+    // The text itself, one cell per byte (we assume ASCII).
+    const l = self.buffer.line(row);
+    const show_sel = !Pos.eql(self.sel.anchor, self.sel.head);
+    var col = self.left;
+    x = gutter;
+    while (col <= l.len and x < win.width) : ({
+        col += 1;
+        x += 1;
+    }) {
+        const selected = show_sel and self.sel.contains(.{ .row = row, .col = col });
+        if (col == l.len) {
+            // The implicit newline: draw a selected blank so line-wise
+            // selections are visible past the last character.
+            if (selected) {
+                win.writeCell(@intCast(x), y, .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = selection_style,
+                });
+            }
+            break;
+        }
+        win.writeCell(@intCast(x), y, .{
+            .char = .{ .grapheme = charGrapheme(l[col]), .width = 1 },
+            .style = if (selected) selection_style else .{},
+        });
+    }
+}
+
+/// Render the mode, file name, modification indicator, and cursor position.
+fn drawStatusLine(self: *Editor, win: vaxis.Window) void {
+    const y: u16 = win.height - 2;
+    const bar_style: vaxis.Style = .{ .bg = .{ .index = 8 }, .fg = .{ .index = 15 } };
+
+    var x: u16 = 0;
+    while (x < win.width) : (x += 1) {
+        win.writeCell(x, y, .{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = bar_style,
+        });
+    }
+
+    var buf: [256]u8 = undefined;
+    const left_text = std.fmt.bufPrint(&buf, " {s}  {s}{s}", .{
+        self.mode.label(),
+        self.buffer.path orelse "[scratch]",
+        if (self.buffer.modified) " [+]" else "",
+    }) catch return;
+    writeText(win, 0, y, left_text, bar_style);
+
+    var rbuf: [64]u8 = undefined;
+    const right_text = std.fmt.bufPrint(&rbuf, "{d}:{d} ", .{
+        self.sel.head.row + 1,
+        self.sel.head.col + 1,
+    }) catch return;
+    if (right_text.len < win.width) {
+        writeText(win, @intCast(win.width - right_text.len), y, right_text, bar_style);
+    }
+}
+
+/// Render the command prompt or current status message on the bottom row.
+fn drawMessageLine(self: *Editor, win: vaxis.Window) void {
+    const y: u16 = win.height - 1;
+    if (self.mode == .command or self.mode == .command_extend) {
+        var buf: [256]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, ":{s}", .{self.cmd.items}) catch return;
+        writeText(win, 0, y, text, .{});
+    } else {
+        writeText(win, 0, y, self.status.items, .{});
+    }
+}
+
+/// Write byte-oriented text into terminal cells, clipping at the window edge.
+fn writeText(win: vaxis.Window, x_start: u16, y: u16, text: []const u8, style: vaxis.Style) void {
+    var x = x_start;
+    for (text) |ch| {
+        if (x >= win.width) break;
+        win.writeCell(x, y, .{
+            .char = .{ .grapheme = charGrapheme(ch), .width = 1 },
+            .style = style,
+        });
+        x += 1;
+    }
+}
+
+/// vaxis cells hold a *grapheme* (a string), not a byte. Cells don't own
+/// their graphemes, so we index into a static table of all 128 ASCII
+/// characters to get a stable one-byte slice.
+const ascii_table: [128]u8 = blk: {
+    var table: [128]u8 = undefined;
+    for (&table, 0..) |*ch, i| ch.* = i;
+    break :blk table;
+};
+
+/// Return a stable ASCII grapheme slice, or a question mark for a non-ASCII byte.
+fn charGrapheme(ch: u8) []const u8 {
+    if (ch < 128) return ascii_table[ch .. ch + 1];
+    return "?";
+}
+
+/// Return the number of decimal digits needed to display `n`.
+fn numDigits(n: usize) usize {
+    var digits: usize = 1;
+    var value = n;
+    while (value >= 10) : (value /= 10) digits += 1;
+    return digits;
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Send each byte of a test key sequence through the editor key dispatcher.
+// TODO: maybe move to a test helpers module?
+fn simulateKeySequence(editor: *Editor, sequence: []const u8) !void {
+    for (sequence) |key| {
+        try editor.handleKey(.{ .codepoint = key });
+    }
 }

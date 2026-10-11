@@ -5,36 +5,61 @@
 //! newline: position `(row, line_len)` addresses that newline character.
 //! This makes deleting across line boundaries fall out naturally.
 
+// ---------------------------------------------------------------------------
+// Imports and module alias
+// ---------------------------------------------------------------------------
+
+/// Standard library collections, allocation, and file I/O.
 const std = @import("std");
 
+/// The text buffer state and operations defined by this module.
 const Buffer = @This();
+
+// ---------------------------------------------------------------------------
+// Positions and line storage
+// ---------------------------------------------------------------------------
 
 /// A position in the buffer. `col` may be equal to the line length, in
 /// which case it addresses the implicit newline at the end of the line.
 pub const Pos = struct {
+    /// Zero-based line index.
     row: usize = 0,
+    /// Zero-based byte column, including the implicit newline position.
     col: usize = 0,
 
+    /// Compare positions in buffer order, first by row and then by column.
     pub fn lessThan(a: Pos, b: Pos) bool {
         if (a.row != b.row) return a.row < b.row;
         return a.col < b.col;
     }
 
+    /// Report whether both row and column are equal.
     pub fn eql(a: Pos, b: Pos) bool {
         return a.row == b.row and a.col == b.col;
     }
 };
 
+/// A growable byte array containing one line without its implicit newline.
 pub const Line = std.ArrayList(u8);
 
+// ---------------------------------------------------------------------------
+// Buffer state
+// ---------------------------------------------------------------------------
+
+/// Allocator for line storage and the owned file path.
 alloc: std.mem.Allocator,
+/// Stored lines, with implicit newlines between adjacent entries.
 lines: std.ArrayList(Line),
 /// The file this buffer was loaded from (owned by the buffer), if any.
 path: ?[]const u8,
 /// Set whenever the buffer differs from what is on disk.
 modified: bool,
 
-/// A buffer always contains at least one (possibly empty) line.
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+/// Create a buffer containing one empty line with no file path or modifications.
 pub fn init(alloc: std.mem.Allocator) !Buffer {
     var lines: std.ArrayList(Line) = .empty;
     try lines.append(alloc, .empty);
@@ -46,6 +71,7 @@ pub fn init(alloc: std.mem.Allocator) !Buffer {
     };
 }
 
+/// Release all lines and the owned file path.
 pub fn deinit(self: *Buffer) void {
     for (self.lines.items) |*l| l.deinit(self.alloc);
     self.lines.deinit(self.alloc);
@@ -53,6 +79,11 @@ pub fn deinit(self: *Buffer) void {
     self.* = undefined;
 }
 
+// ---------------------------------------------------------------------------
+// Line access and position bounds
+// ---------------------------------------------------------------------------
+
+/// Return the number of stored lines, including an empty EOF line after a final newline.
 pub fn lineCount(self: *const Buffer) usize {
     return self.lines.items.len;
 }
@@ -68,8 +99,27 @@ pub fn line(self: *const Buffer, row: usize) []const u8 {
     return self.lines.items[row].items;
 }
 
+/// Return the byte length of a line, excluding its implicit newline.
 pub fn lineLen(self: *const Buffer, row: usize) usize {
     return self.line(row).len;
+}
+
+/// Clamp a position so it addresses at most the implicit newline of a
+/// valid row.
+pub fn clamp(self: *const Buffer, pos: Pos) Pos {
+    const row = @min(pos.row, self.lineCount() - 1);
+    return .{ .row = row, .col = @min(pos.col, self.lineLen(row)) };
+}
+
+// ---------------------------------------------------------------------------
+// File access
+// ---------------------------------------------------------------------------
+
+/// Replace the file path with a buffer-owned copy of `path`.
+pub fn setPath(self: *Buffer, path: []const u8) !void {
+    const owned = try self.alloc.dupe(u8, path);
+    if (self.path) |p| self.alloc.free(p);
+    self.path = owned;
 }
 
 /// Replace the buffer contents with the contents of the file at `path`.
@@ -133,18 +183,33 @@ pub fn save(self: *Buffer, io: std.Io) !usize {
     return text.items.len;
 }
 
-pub fn setPath(self: *Buffer, path: []const u8) !void {
-    const owned = try self.alloc.dupe(u8, path);
-    if (self.path) |p| self.alloc.free(p);
-    self.path = owned;
+test "loading and saving preserves trailing newline positions and file contents" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ path, "sample" });
+    defer std.testing.allocator.free(file_path);
+
+    for ([_][]const u8{ "}", "}\n", "}\n\n", "" }) |original| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample", .data = original });
+        var buf = try Buffer.init(std.testing.allocator);
+        defer buf.deinit();
+        try buf.loadFile(std.testing.io, file_path);
+        try std.testing.expectEqual(1 + std.mem.count(u8, original, "\n"), buf.lineCount());
+        if (std.mem.endsWith(u8, original, "\n")) {
+            try std.testing.expectEqualStrings("", buf.line(buf.lineCount() - 1));
+        }
+        try std.testing.expectEqual(original.len, try buf.save(std.testing.io));
+        const saved = try tmp.dir.readFileAlloc(std.testing.io, "sample", std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(saved);
+        try std.testing.expectEqualStrings(original, saved);
+    }
 }
 
-/// Clamp a position so it addresses at most the implicit newline of a
-/// valid row.
-pub fn clamp(self: *const Buffer, pos: Pos) Pos {
-    const row = @min(pos.row, self.lineCount() - 1);
-    return .{ .row = row, .col = @min(pos.col, self.lineLen(row)) };
-}
+// ---------------------------------------------------------------------------
+// Text insertion
+// ---------------------------------------------------------------------------
 
 /// Insert `text` (no newlines allowed) at `pos`.
 pub fn insertSlice(self: *Buffer, pos: Pos, text: []const u8) !void {
@@ -164,6 +229,29 @@ pub fn splitLine(self: *Buffer, pos: Pos) !void {
     self.lines.items[pos.row].shrinkRetainingCapacity(pos.col);
     self.modified = true;
 }
+
+/// Insert text that may contain newlines at `pos`. Returns the position
+/// just after the inserted text.
+pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
+    var cur = self.clamp(pos);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (it.next()) |chunk| {
+        if (!first) {
+            try self.splitLine(cur);
+            cur = .{ .row = cur.row + 1, .col = 0 };
+        }
+        first = false;
+        try self.insertSlice(cur, chunk);
+        cur.col += chunk.len;
+    }
+    self.modified = true;
+    return cur;
+}
+
+// ---------------------------------------------------------------------------
+// Range deletion
+// ---------------------------------------------------------------------------
 
 /// Delete the inclusive range [start, end]. A position with
 /// `col == lineLen(row)` addresses the newline at the end of that row, so
@@ -212,77 +300,12 @@ pub fn deleteRange(self: *Buffer, a: Pos, b: Pos) !void {
     }
 }
 
-/// Copy the inclusive range [start, end] into a newly allocated string.
-/// Newlines are included where the range crosses line ends.
-pub fn copyRange(self: *const Buffer, a: Pos, b: Pos, alloc: std.mem.Allocator) ![]u8 {
-    var start = self.clamp(a);
-    var end = self.clamp(b);
-    if (Pos.lessThan(end, start)) std.mem.swap(Pos, &start, &end);
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-
-    var row = start.row;
-    while (row <= end.row) : (row += 1) {
-        const l = self.line(row);
-        const from = if (row == start.row) start.col else 0;
-        const to = if (row == end.row) @min(end.col + 1, l.len) else l.len;
-        if (from < to) try out.appendSlice(alloc, l[from..to]);
-        const newline_included = row < end.row or end.col >= l.len;
-        if (newline_included) try out.append(alloc, '\n');
-    }
-    return out.toOwnedSlice(alloc);
-}
-
-/// Insert text that may contain newlines at `pos`. Returns the position
-/// just after the inserted text.
-pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
-    var cur = self.clamp(pos);
-    var it = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
-    while (it.next()) |chunk| {
-        if (!first) {
-            try self.splitLine(cur);
-            cur = .{ .row = cur.row + 1, .col = 0 };
-        }
-        first = false;
-        try self.insertSlice(cur, chunk);
-        cur.col += chunk.len;
-    }
-    self.modified = true;
-    return cur;
-}
-
 test "deleteRange within a line" {
     var buf: Buffer = try .init(std.testing.allocator);
     defer buf.deinit();
     _ = try buf.insertText(.{}, "hello world");
     try buf.deleteRange(.{ .col = 5 }, .{ .col = 10 });
     try std.testing.expectEqualStrings("hello", buf.line(0));
-}
-
-test "loading and saving preserves trailing newline positions and file contents" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(path);
-    const file_path = try std.fs.path.join(std.testing.allocator, &.{ path, "sample" });
-    defer std.testing.allocator.free(file_path);
-
-    for ([_][]const u8{ "}", "}\n", "}\n\n", "" }) |original| {
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample", .data = original });
-        var buf = try Buffer.init(std.testing.allocator);
-        defer buf.deinit();
-        try buf.loadFile(std.testing.io, file_path);
-        try std.testing.expectEqual(1 + std.mem.count(u8, original, "\n"), buf.lineCount());
-        if (std.mem.endsWith(u8, original, "\n")) {
-            try std.testing.expectEqualStrings("", buf.line(buf.lineCount() - 1));
-        }
-        try std.testing.expectEqual(original.len, try buf.save(std.testing.io));
-        const saved = try tmp.dir.readFileAlloc(std.testing.io, "sample", std.testing.allocator, .limited(1024));
-        defer std.testing.allocator.free(saved);
-        try std.testing.expectEqualStrings(original, saved);
-    }
 }
 
 test "deleting the newline joins lines" {
@@ -312,6 +335,33 @@ test "delete a whole line including its newline" {
     try std.testing.expectEqual(2, buf.lineCount());
     try std.testing.expectEqualStrings("one", buf.line(0));
     try std.testing.expectEqualStrings("three", buf.line(1));
+}
+
+// ---------------------------------------------------------------------------
+// Range copying
+// ---------------------------------------------------------------------------
+
+/// Copy the inclusive range [start, end] into a newly allocated string.
+/// Newlines are included where the range crosses line ends.
+/// The caller owns the returned slice and must free it with `alloc`.
+pub fn copyRange(self: *const Buffer, a: Pos, b: Pos, alloc: std.mem.Allocator) ![]u8 {
+    var start = self.clamp(a);
+    var end = self.clamp(b);
+    if (Pos.lessThan(end, start)) std.mem.swap(Pos, &start, &end);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var row = start.row;
+    while (row <= end.row) : (row += 1) {
+        const l = self.line(row);
+        const from = if (row == start.row) start.col else 0;
+        const to = if (row == end.row) @min(end.col + 1, l.len) else l.len;
+        if (from < to) try out.appendSlice(alloc, l[from..to]);
+        const newline_included = row < end.row or end.col >= l.len;
+        if (newline_included) try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 test "copyRange round trips through insertText" {
