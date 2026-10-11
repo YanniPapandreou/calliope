@@ -269,6 +269,8 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     else if (key.matches('x', .{})) {
         const count = try self.parseCount();
         self.selectLine(count);
+    } else if (key.matches('X', .{})) {
+        self.extendToLineBounds();
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
     } else if (key.matches(';', .{ .alt = true })) {
@@ -389,6 +391,8 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     else if (key.matches('x', .{})) {
         const count = try self.parseCount();
         self.selectLine(count);
+    } else if (key.matches('X', .{})) {
+        self.extendToLineBounds();
     } else if (key.matches(';', .{})) {
         self.sel.collapse();
     } else if (key.matches(';', .{ .alt = true })) {
@@ -1343,6 +1347,74 @@ fn selectLineOnce(self: *Editor) void {
 fn selectLine(self: *Editor, count: usize) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.selectLineOnce();
+}
+
+/// `X`: Extend selection to line bounds.
+fn extendToLineBounds(self: *Editor) void {
+    self.status.clearRetainingCapacity();
+    const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
+    const lo = self.sel.min();
+    const hi = self.sel.max();
+    self.sel.anchor = .{ .row = lo.row, .col = 0 };
+    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
+    if (reversed) std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+}
+
+test "extending to line bounds works in normal mode" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 3 }, .head = .{ .row = 2, .col = 7 } };
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.head);
+    // press X again to ensure nothing changes
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.head);
+}
+
+test "extending to line bounds works in select mode" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 3 }, .head = .{ .row = 2, .col = 7 } };
+    editor.mode = .select;
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.head);
+    // press X again to ensure nothing changes
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.head);
+}
+
+test "extending to line bounds works in normal mode when head is before anchor" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 3 }, .head = .{ .row = 2, .col = 7 } };
+    // reverse
+    std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.anchor);
+    // press X again to ensure nothing changes
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.anchor);
+}
+
+test "extending to line bounds works in select mode when head is before anchor" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 3 }, .head = .{ .row = 2, .col = 7 } };
+    std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+    editor.mode = .select;
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.anchor);
+    // press X again to ensure nothing changes
+    try simulateKeySequence(&editor, "X");
+    try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, editor.sel.anchor);
 }
 
 // ---------------------------------------------------------------------------
