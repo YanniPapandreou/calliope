@@ -546,12 +546,7 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches(vaxis.Key.enter, .{})) {
         try self.insertBytes("\n");
     } else if (key.matches(vaxis.Key.backspace, .{})) {
-        const head = self.sel.head;
-        const prev = self.buffer.posBackward(head) orelse return;
-        try self.buffer.deleteRange(prev, prev);
-        self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, head);
-        self.sel.head = prev;
-        self.goal_col = prev.col;
+        try self.backspace();
     } else if (key.matches(vaxis.Key.tab, .{})) {
         try self.insertBytes("    ");
     } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
@@ -563,7 +558,81 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
             else => unreachable,
         }
     } else if (key.text) |text| {
-        try self.insertBytes(text);
+        try self.insertTypedText(text);
+    }
+}
+
+const auto_pairs = [_]struct { open: u8, close: u8 }{
+    .{ .open = '(', .close = ')' },
+    .{ .open = '{', .close = '}' },
+    .{ .open = '[', .close = ']' },
+    .{ .open = '\'', .close = '\'' },
+    .{ .open = '"', .close = '"' },
+    .{ .open = '`', .close = '`' },
+};
+
+/// Return a closer when a single-byte opener is allowed by its surrounding text.
+fn autoPairClosing(self: *const Editor, text: []const u8) ?u8 {
+    if (text.len != 1) return null;
+    for (auto_pairs) |pair| {
+        if (text[0] != pair.open) continue;
+        if (self.buffer.byteAt(self.sel.head)) |next| {
+            if (std.ascii.isAlphanumeric(next)) return null;
+        }
+        // Symmetric pairs (quotes) should not add a closer after a word.
+        if (pair.open == pair.close) {
+            if (self.buffer.posBackward(self.sel.head)) |prev_pos| {
+                if (self.buffer.byteAt(prev_pos)) |prev| {
+                    if (std.ascii.isAlphanumeric(prev)) return null;
+                }
+            }
+        }
+        return pair.close;
+    }
+    return null;
+}
+
+/// Return the inclusive Backspace deletion endpoint: `head` for an empty
+/// matching auto-pair, or `prev` for ordinary single-character deletion.
+fn backspaceEnd(self: *const Editor, prev: Pos, head: Pos) Pos {
+    const previous_byte = self.buffer.byteAt(prev) orelse return prev;
+    const current_byte = self.buffer.byteAt(head) orelse return prev;
+
+    for (auto_pairs) |pair| {
+        if (pair.open == previous_byte and pair.close == current_byte) {
+            return head;
+        }
+    }
+    return prev;
+}
+
+/// Delete the previous character or an empty matching pair, updating the selection.
+fn backspace(self: *Editor) !void {
+    const head = self.sel.head;
+    const prev = self.buffer.posBackward(head) orelse return;
+    const end = self.backspaceEnd(prev, head);
+    const after_deleted = self.buffer.posForwardOrEnd(end);
+    try self.buffer.deleteRange(prev, end);
+    self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, after_deleted);
+    self.sel.head = prev;
+    self.goal_col = prev.col;
+}
+
+/// Insert typed text, adding a matching closer when allowed by the surrounding text.
+fn insertTypedText(self: *Editor, text: []const u8) !void {
+    // Inspect the original neighbors before inserting the opening character.
+    const closing = self.autoPairClosing(text);
+    try self.insertBytes(text);
+    if (closing) |byte| {
+        const cursor = self.sel.head;
+        const collapsed = Pos.eql(self.sel.anchor, cursor);
+        try self.insertBytes(&.{byte});
+        // Keep typing between the pair and preserve any original selection.
+        self.sel.head = cursor;
+        if (collapsed) {
+            self.sel.anchor = cursor;
+        }
+        self.goal_col = cursor.col;
     }
 }
 
@@ -613,6 +682,153 @@ test "insert tab newline and backspace preserve a multiline selection" {
     try std.testing.expectEqualDeep(original, editor.sel);
     try std.testing.expectEqualStrings("alpha", editor.buffer.line(0));
     try std.testing.expectEqualStrings("beta", editor.buffer.line(1));
+}
+
+test "auto-pair works and when exiting selection is on closing pair" {
+    const openings = [_][]const u8{ "(", "{", "[", "'", "\"", "`" };
+    const closings = [_][]const u8{ ")", "}", "]", "'", "\"", "`" };
+    const pairs = [_][]const u8{ "()", "{}", "[]", "''", "\"\"", "``" };
+    for (openings, closings, pairs) |opening, closing, pair| {
+        var editor = try initTestEditor("");
+        defer editor.deinit();
+        editor.mode = .insert;
+        try editor.handleKey(.{ .codepoint = opening[0], .text = opening });
+        try std.testing.expectEqual(Mode.insert, editor.mode);
+        try std.testing.expectEqualStrings(pair, editor.buffer.line(0));
+        try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+        try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+        try expectSelectedText(&editor, closing);
+    }
+}
+
+test "backspace after auto-pair insertion erases the whole pair" {
+    const openings = [_][]const u8{ "(", "{", "[", "'", "\"", "`" };
+    const pairs = [_][]const u8{ "()", "{}", "[]", "''", "\"\"", "``" };
+    for (openings, pairs) |opening, pair| {
+        var editor = try initTestEditor("");
+        defer editor.deinit();
+        editor.mode = .insert;
+        try editor.handleKey(.{ .codepoint = opening[0], .text = opening });
+        try std.testing.expectEqualStrings(pair, editor.buffer.line(0));
+        try editor.handleKey(.{ .codepoint = vaxis.Key.backspace });
+        try std.testing.expectEqual(Mode.insert, editor.mode);
+        try std.testing.expectEqualStrings("", editor.buffer.line(0));
+        try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+        try std.testing.expectEqualDeep(Pos{}, editor.sel.head);
+        try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+        try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+    }
+}
+
+test "backspace inside an existing empty pair erases the whole pair" {
+    const pairs = [_][]const u8{ "()", "{}", "[]", "''", "\"\"", "``" };
+    for (pairs) |pair| {
+        var editor = try initTestEditor(pair);
+        defer editor.deinit();
+        editor.mode = .insert;
+        editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } };
+        editor.goal_col = 1;
+
+        try editor.handleKey(.{ .codepoint = vaxis.Key.backspace });
+        try std.testing.expectEqual(Mode.insert, editor.mode);
+        try std.testing.expectEqualStrings("", editor.buffer.line(0));
+        try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+        try std.testing.expectEqualDeep(Pos{}, editor.sel.head);
+        try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+        try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+    }
+}
+
+test "auto-pair closing depends on the character after the cursor" {
+    const openings = [_][]const u8{ "(", "{", "[", "'", "\"", "`" };
+    const pairs = [_][]const u8{ "()", "{}", "[]", "''", "\"\"", "``" };
+    const cases = [_]struct { text: []const u8, should_close: bool }{
+        .{ .text = "hello", .should_close = false },
+        .{ .text = "Hello", .should_close = false },
+        .{ .text = "123", .should_close = false },
+        .{ .text = "", .should_close = true },
+        .{ .text = " hello", .should_close = true },
+        .{ .text = "\thello", .should_close = true },
+        .{ .text = ";", .should_close = true },
+    };
+    for (openings, pairs) |opening, pair| {
+        for (cases) |case| {
+            var editor = try initTestEditor(case.text);
+            defer editor.deinit();
+            editor.mode = .insert;
+            try editor.handleKey(.{ .codepoint = opening[0], .text = opening });
+
+            const expected = try std.mem.concat(std.testing.allocator, u8, &.{
+                if (case.should_close) pair else opening,
+                case.text,
+            });
+            defer std.testing.allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, editor.buffer.line(0));
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+            try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+        }
+    }
+}
+
+test "quote auto-pairs also depend on the character before the cursor" {
+    const quotes = [_][]const u8{ "'", "\"", "`" };
+    const cases = [_]struct { text: []const u8, should_close: bool }{
+        .{ .text = "don", .should_close = false },
+        .{ .text = "DON", .should_close = false },
+        .{ .text = "123", .should_close = false },
+        .{ .text = "", .should_close = true },
+        .{ .text = "word ", .should_close = true },
+        .{ .text = "\t", .should_close = true },
+        .{ .text = "=", .should_close = true },
+    };
+    for (quotes) |quote| {
+        for (cases) |case| {
+            var editor = try initTestEditor(case.text);
+            defer editor.deinit();
+            editor.mode = .insert;
+            const start = Pos{ .col = case.text.len };
+            editor.sel = .{ .anchor = start, .head = start };
+            editor.goal_col = start.col;
+            try editor.handleKey(.{ .codepoint = quote[0], .text = quote });
+
+            const expected = try std.mem.concat(std.testing.allocator, u8, &.{
+                case.text,
+                quote,
+                if (case.should_close) quote else "",
+            });
+            defer std.testing.allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, editor.buffer.line(0));
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expectEqualDeep(Pos{ .col = start.col + 1 }, editor.sel.head);
+            try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+            try std.testing.expectEqual(start.col + 1, editor.goal_col);
+        }
+    }
+}
+
+test "bracket auto-pairs still close after alphanumeric characters" {
+    const openings = [_][]const u8{ "(", "{", "[" };
+    const pairs = [_][]const u8{ "()", "{}", "[]" };
+    for (openings, pairs) |opening, pair| {
+        for ([_][]const u8{ "word", "123" }) |prefix| {
+            var editor = try initTestEditor(prefix);
+            defer editor.deinit();
+            editor.mode = .insert;
+            const start = Pos{ .col = prefix.len };
+            editor.sel = .{ .anchor = start, .head = start };
+            editor.goal_col = start.col;
+            try editor.handleKey(.{ .codepoint = opening[0], .text = opening });
+
+            const expected = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, pair });
+            defer std.testing.allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = start.col + 1 }, editor.sel.head);
+            try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+        }
+    }
 }
 
 /// Handle a goto-mode key and return to normal or select mode.
