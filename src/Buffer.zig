@@ -294,6 +294,18 @@ pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
 }
 
 // ---------------------------------------------------------------------------
+// Text replacement
+// ---------------------------------------------------------------------------
+
+/// Replace text at `pos` by `text`.
+pub fn replaceText(self: *Buffer, pos: Pos, text: u8) void {
+    const clamped = self.clamp(pos);
+    // assert we got a valid position
+    std.debug.assert(clamped.eql(pos));
+    self.lines.items[pos.row].items[pos.col] = text;
+}
+
+// ---------------------------------------------------------------------------
 // Range deletion
 // ---------------------------------------------------------------------------
 

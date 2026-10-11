@@ -27,7 +27,7 @@ const Editor = @This();
 // Modes and selections
 // ---------------------------------------------------------------------------
 
-/// Primary editing modes and temporary goto or command modes.
+/// Primary editing modes and temporary goto, command or replace modes.
 pub const Mode = enum {
     /// Plain motions collapse the selection; changes act on selected text.
     normal,
@@ -43,6 +43,7 @@ pub const Mode = enum {
     command, // entered with `:` in normal mode
     /// Command-line mode entered from select mode.
     command_extend, // entered with `:` in select mode
+    replace, // temporary replace-mode entered from normal mode when pressing `r`
 
     /// Return the short mode label displayed in the status bar.
     pub fn label(self: Mode) []const u8 {
@@ -55,6 +56,7 @@ pub const Mode = enum {
             .goto_extend => "GOTO_EXT",
             .command => "CMD",
             .command_extend => "CMD",
+            .replace => "REPLACE",
         };
     }
 };
@@ -221,6 +223,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
         .goto_extend => try self.gotoKey(key, true),
         .command => try self.commandKey(key, false),
         .command_extend => try self.commandKey(key, true),
+        .replace => self.replaceKey(key),
     }
 }
 
@@ -298,6 +301,8 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches('P', .{})) {
         const count = try self.parseCount();
         try self.paste(.before, count);
+    } else if (key.matches('R', .{})) {
+        try self.replaceSelectionWithRegister();
     }
     // Entering insert mode
     else if (key.matches('i', .{})) {
@@ -331,6 +336,8 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches(':', .{})) {
         self.mode = .command;
         self.cmd.clearRetainingCapacity();
+    } else if (key.matches('r', .{})) {
+        self.mode = .replace;
     }
     // Misc
     else if (key.matches(vaxis.Key.escape, .{})) {
@@ -426,6 +433,8 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         const count = try self.parseCount();
         try self.paste(.before, count);
         self.mode = .normal;
+    } else if (key.matches('R', .{})) {
+        try self.replaceSelectionWithRegister();
     }
     // Entering insert mode
     else if (key.matches('i', .{})) {
@@ -651,6 +660,10 @@ test "ge handles empty last lines and nonempty last lines" {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Commands and mode transitions
+// ---------------------------------------------------------------------------
+
 /// Edit or execute the command line and restore the appropriate mode.
 fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
@@ -669,10 +682,6 @@ fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
         try self.cmd.appendSlice(self.alloc, text);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Commands and mode transitions
-// ---------------------------------------------------------------------------
 
 /// Execute a file, quit, or line-number command from the command line.
 fn runCommand(self: *Editor, extend: bool) !void {
@@ -726,6 +735,42 @@ fn enterNormal(self: *Editor) void {
 fn enterInsert(self: *Editor) void {
     self.mode = .insert;
     self.sel.collapse();
+}
+
+// ---------------------------------------------------------------------------
+// Replace mode
+// ---------------------------------------------------------------------------
+
+/// Handle replace-mode keys; next key pressed is used to replace all text in selection.
+fn replaceKey(self: *Editor, key: vaxis.Key) void {
+    if (key.matches(vaxis.Key.escape, .{})) {
+        self.mode = .normal;
+    } else {
+        const text: u8 = @intCast(key.codepoint);
+        var cur = self.sel.min();
+        const hi = self.sel.max();
+        while (Pos.lessThan(cur, hi)) : (cur = self.posRightOnce(cur)) {
+            self.buffer.replaceText(cur, text);
+        }
+        self.buffer.replaceText(hi, text);
+        self.mode = .normal;
+    }
+}
+
+test "replaceKey works for width 1 selections" {
+    var editor = try initTestEditor("Hello");
+    defer editor.deinit();
+    try simulateKeySequence(&editor, "rh");
+    try expectSelectedText(&editor, "h");
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+}
+
+test "replaceKey works for width > 1 selections" {
+    var editor = try initTestEditor("Hello");
+    defer editor.deinit();
+    try simulateKeySequence(&editor, "wr!");
+    try expectSelectedText(&editor, "!!!!!");
+    try std.testing.expectEqualStrings("!!!!!", editor.buffer.line(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1651,6 +1696,16 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
     }
 }
 
+/// Replace the selection with the register and select the replacement in its original direction.
+fn replaceSelectionWithRegister(self: *Editor) !void {
+    const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
+    try self.deleteSelection(false);
+    self.mode = .normal;
+    try self.paste(.before, 1);
+    if (reversed) std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+    self.goal_col = self.sel.head.col;
+}
+
 test "paste in normal mode moves selection to pasted text" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
@@ -1760,6 +1815,26 @@ test "count works with paste (P) in select mode and preserves original selection
         try std.testing.expectEqualStrings("const newnewnewBuffer = value;", editor.buffer.line(0));
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
+    }
+}
+
+test "R in normal/select mode replaces selection with yanked text and preserves orientation" {
+    for ([_]Mode{ .normal, .select }) |mode| {
+        for ([_]bool{ false, true }) |reverse| {
+            var editor = try initTestEditor("Hello from the best editor, VScode!");
+            defer editor.deinit();
+            editor.mode = mode;
+            editor.sel = .{ .anchor = .{ .col = 28 }, .head = .{ .col = 33 } };
+            if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+            try expectSelectedText(&editor, "VScode");
+            try editor.register.appendSlice(editor.alloc, "Calliope");
+            try simulateKeySequence(&editor, "R");
+            try expectSelectedText(&editor, "Calliope");
+            try std.testing.expectEqual(reverse, Pos.lessThan(editor.sel.head, editor.sel.anchor));
+            try std.testing.expectEqual(Mode.normal, editor.mode);
+            try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+            try std.testing.expectEqualStrings("Hello from the best editor, Calliope!", editor.buffer.line(0));
+        }
     }
 }
 
