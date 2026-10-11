@@ -1411,9 +1411,7 @@ test "paste in normal mode moves selection to pasted text" {
     const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
     defer editor.alloc.free(selected);
     try std.testing.expectEqualStrings("from ", selected);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("Hello from Calliope", actual_buffer_text);
+    try std.testing.expectEqualStrings("Hello from Calliope", editor.buffer.line(0));
 }
 
 test "paste in select mode preserves selected text and returns to normal" {
@@ -1456,9 +1454,7 @@ test "count works with paste (p)" {
     const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
     defer editor.alloc.free(selected);
     try std.testing.expectEqualStrings(expected_selection, selected);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("constconstconstconst x = 42;", actual_buffer_text);
+    try std.testing.expectEqualStrings("constconstconstconst x = 42;", editor.buffer.line(0));
 }
 
 test "count works with paste (p) in select mode and preserves original selection" {
@@ -1482,9 +1478,7 @@ test "count works with paste (p) in select mode and preserves original selection
         const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings("Buffer", selected);
-        const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual_buffer_text);
-        try std.testing.expectEqualStrings("const Buffernewnewnew = value;", actual_buffer_text);
+        try std.testing.expectEqualStrings("const Buffernewnewnew = value;", editor.buffer.line(0));
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
     }
@@ -1504,9 +1498,7 @@ test "count works with paste (P)" {
     try std.testing.expectEqualStrings("constconstconst", selected);
     try std.testing.expectEqualDeep(Pos{ .col = 0 }, editor.sel.anchor);
     try std.testing.expectEqualDeep(Pos{ .col = 14 }, editor.sel.head);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("constconstconstconst x = 42;", actual_buffer_text);
+    try std.testing.expectEqualStrings("constconstconstconst x = 42;", editor.buffer.line(0));
     try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
 }
 
@@ -1533,9 +1525,7 @@ test "count works with paste (P) in select mode and preserves original selection
         const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
         defer editor.alloc.free(selected);
         try std.testing.expectEqualStrings("Buffer", selected);
-        const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual_buffer_text);
-        try std.testing.expectEqualStrings("const newnewnewBuffer = value;", actual_buffer_text);
+        try std.testing.expectEqualStrings("const newnewnewBuffer = value;", editor.buffer.line(0));
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
     }
@@ -1571,9 +1561,7 @@ test "o opens a new line below" {
     try std.testing.expectEqual(2, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "Hello from Calliope!", "" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
@@ -1592,9 +1580,7 @@ test "count with o opens several new lines below" {
     try std.testing.expectEqual(4, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "Hello from Calliope!", "", "", "" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
@@ -1624,9 +1610,7 @@ test "O opens a new line above" {
     try std.testing.expectEqual(2, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "", "Hello from Calliope!" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
@@ -1645,9 +1629,7 @@ test "count with O opens several new lines above" {
     try std.testing.expectEqual(4, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "", "", "", "Hello from Calliope!" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
