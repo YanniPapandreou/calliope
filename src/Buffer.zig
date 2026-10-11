@@ -112,6 +112,21 @@ pub fn clamp(self: *const Buffer, pos: Pos) Pos {
 }
 
 // ---------------------------------------------------------------------------
+// Character/byte/grapheme access
+// ---------------------------------------------------------------------------
+
+// TODO: when allowing unicode maybe rename this or refactor?
+/// Read a byte or implicit newline at a valid position.
+/// The final line-end position is EOF, so it returns null.
+pub fn byteAt(self: *const Buffer, pos: Pos) ?u8 {
+    if (pos.row >= self.lineCount()) return null;
+    const text = self.line(pos.row);
+    if (pos.col < text.len) return text[pos.col];
+    if (pos.col == text.len and pos.row + 1 < self.lineCount()) return '\n';
+    return null;
+}
+
+// ---------------------------------------------------------------------------
 // File access
 // ---------------------------------------------------------------------------
 
@@ -205,6 +220,35 @@ test "loading and saving preserves trailing newline positions and file contents"
         defer std.testing.allocator.free(saved);
         try std.testing.expectEqualStrings(original, saved);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Movement
+// ---------------------------------------------------------------------------
+
+/// Return the next byte position across line boundaries, or null at buffer end.
+pub fn posForward(self: *const Buffer, pos: Pos) ?Pos {
+    if (pos.col < self.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    if (pos.row + 1 < self.lineCount()) {
+        return .{ .row = pos.row + 1, .col = 0 };
+    }
+    return null;
+}
+
+/// Return the next position, retaining `pos` when already at buffer end.
+pub fn posForwardOrEnd(self: *const Buffer, pos: Pos) Pos {
+    return self.posForward(pos) orelse pos;
+}
+
+/// Return the previous byte position across line boundaries, or null at buffer start.
+pub fn posBackward(self: *const Buffer, pos: Pos) ?Pos {
+    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    if (pos.row > 0) {
+        return .{ .row = pos.row - 1, .col = self.lineLen(pos.row - 1) };
+    }
+    return null;
 }
 
 // ---------------------------------------------------------------------------

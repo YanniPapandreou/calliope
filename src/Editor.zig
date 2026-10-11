@@ -91,6 +91,46 @@ pub const Selection = struct {
         // lo <= pos <= hi
         return !Pos.lessThan(pos, lo) and !Pos.lessThan(hi, pos);
     }
+
+    /// Trim whitespace, collapsing an all-whitespace selection to its head.
+    pub fn trim(self: *Selection, buffer: *const Buffer) void {
+        const reversed = Pos.lessThan(self.head, self.anchor);
+        var lo = self.min();
+        var hi = self.max();
+
+        // advance lo while its byte is whitespace
+        while (true) {
+            const byte = buffer.byteAt(lo) orelse return;
+            if (!std.ascii.isWhitespace(byte)) break;
+
+            // All selected bytes were whitespace; keep the original head.
+            if (Pos.eql(lo, hi)) {
+                self.collapse();
+                return;
+            }
+
+            lo = buffer.posForward(lo) orelse return;
+        }
+
+        // retreat hi while its byte is whitespace
+        while (true) {
+            const byte = buffer.byteAt(hi) orelse return;
+            if (!std.ascii.isWhitespace(byte)) break;
+
+            // The leading scan stopped at a non-whitespace byte.
+            if (Pos.eql(lo, hi)) return;
+
+            hi = buffer.posBackward(hi) orelse return;
+        }
+
+        if (reversed) {
+            self.head = lo;
+            self.anchor = hi;
+        } else {
+            self.anchor = lo;
+            self.head = hi;
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -225,6 +265,11 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches(';', .{ .alt = true })) {
         std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
     }
+    // trim whitespace from selections
+    else if (key.matches('_', .{})) {
+        self.sel.trim(&self.buffer);
+        self.goal_col = self.sel.head.col;
+    }
     // Changes
     else if (key.matches('d', .{})) {
         try self.deleteSelection(true);
@@ -330,6 +375,11 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     } else if (key.matches(';', .{ .alt = true })) {
         std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
     }
+    // trim whitespace from selections
+    else if (key.matches('_', .{})) {
+        self.sel.trim(&self.buffer);
+        self.goal_col = self.sel.head.col;
+    }
     // changes
     else if (key.matches('d', .{})) {
         try self.deleteSelection(true);
@@ -391,6 +441,46 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
+test "_ trims whitespace from selection" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+        .sel = .{
+            .anchor = .{ .col = 0 },
+            .head = .{ .col = 8 },
+        },
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "  hello  ");
+
+    try simulateKeySequence(&editor, "_");
+
+    try std.testing.expectEqualDeep(Pos{ .col = 2 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 6 }, editor.sel.head);
+    try std.testing.expectEqualStrings("  hello  ", editor.buffer.line(0));
+}
+
+test "_ collapses selection of just whitespace to a single space located at head" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+        .sel = .{
+            .anchor = .{ .col = 0 },
+            .head = .{ .col = 8 },
+        },
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "         ");
+
+    try simulateKeySequence(&editor, "_");
+
+    try std.testing.expectEqualDeep(Pos{ .col = 8 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 8 }, editor.sel.head);
+    try std.testing.expectEqualStrings("         ", editor.buffer.line(0));
+}
+
 test "i in select mode preserves the range with the cursor at its beginning" {
     for ([_]bool{ false, true }) |reverse| {
         var editor: Editor = .{
@@ -420,7 +510,7 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
         try self.insertBytes("\n");
     } else if (key.matches(vaxis.Key.backspace, .{})) {
         const head = self.sel.head;
-        const prev = self.posBackward(head) orelse return;
+        const prev = self.buffer.posBackward(head) orelse return;
         try self.buffer.deleteRange(prev, prev);
         self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, head);
         self.sel.head = prev;
@@ -780,31 +870,6 @@ test "right motion reaches trailing empty line and stops at EOF" {
     }
 }
 
-/// Return the next byte position across line boundaries, or null at buffer end.
-fn posForward(self: *Editor, pos: Pos) ?Pos {
-    if (pos.col < self.buffer.lineLen(pos.row)) {
-        return .{ .row = pos.row, .col = pos.col + 1 };
-    }
-    if (pos.row + 1 < self.buffer.lineCount()) {
-        return .{ .row = pos.row + 1, .col = 0 };
-    }
-    return null;
-}
-
-/// Return the next position, retaining `pos` when already at buffer end.
-fn posForwardOrEnd(self: *Editor, pos: Pos) Pos {
-    return self.posForward(pos) orelse pos;
-}
-
-/// Return the previous byte position across line boundaries, or null at buffer start.
-fn posBackward(self: *Editor, pos: Pos) ?Pos {
-    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
-    if (pos.row > 0) {
-        return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
-    }
-    return null;
-}
-
 /// Move by a signed row offset while retaining the desired column.
 fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
     const head = self.sel.head;
@@ -893,14 +958,14 @@ fn wordBoundary(self: *Editor, a: Pos, b: Pos) bool {
 fn wordForwardOnce(self: *Editor, extend: bool) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
-    var next = self.posForward(previous) orelse return;
+    var next = self.buffer.posForward(previous) orelse return;
     var anchor = if (extend) self.sel.anchor else previous;
 
     // Helix skips initial newlines and starts a fresh selection on the
     // following line. Indentation is a separate step before its first word.
     while (next.col == self.buffer.lineLen(next.row)) {
         previous = next;
-        next = self.posForward(next) orelse return;
+        next = self.buffer.posForward(next) orelse return;
         if (!extend) anchor = next;
     }
     if (previous.col == self.buffer.lineLen(previous.row) and !extend) anchor = next;
@@ -917,7 +982,7 @@ fn wordForwardOnce(self: *Editor, extend: bool) void {
             }
         }
         previous = next;
-        next = self.posForward(next) orelse break;
+        next = self.buffer.posForward(next) orelse break;
     }
     self.sel = .{ .anchor = anchor, .head = previous };
     self.goal_col = previous.col;
@@ -993,12 +1058,12 @@ test "repeated w in select mode selects multiple words" {
 fn wordEndOnce(self: *Editor, extend: bool) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
-    var next = self.posForward(previous) orelse return;
+    var next = self.buffer.posForward(previous) orelse return;
     var anchor = if (extend) self.sel.anchor else previous;
 
     while (self.isNewline(next)) {
         previous = next;
-        next = self.posForward(next) orelse return;
+        next = self.buffer.posForward(next) orelse return;
         if (!extend) anchor = next;
     }
     if (self.isNewline(previous) and !extend) anchor = next;
@@ -1017,7 +1082,7 @@ fn wordEndOnce(self: *Editor, extend: bool) void {
             }
         }
         previous = next;
-        next = self.posForward(next) orelse break;
+        next = self.buffer.posForward(next) orelse break;
     }
     self.sel = .{ .anchor = anchor, .head = previous };
     self.goal_col = previous.col;
@@ -1092,13 +1157,13 @@ test "repeated e in select mode selects multiple words" {
 fn wordBackwardOnce(self: *Editor, extend: bool) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
-    var next = self.posBackward(previous) orelse return;
+    var next = self.buffer.posBackward(previous) orelse return;
     var anchor = if (extend) self.sel.anchor else previous;
 
     // Cross initial newlines without including them in the new selection.
     while (self.isNewline(next)) {
         previous = next;
-        next = self.posBackward(next) orelse return;
+        next = self.buffer.posBackward(next) orelse return;
         if (!extend) anchor = next;
     }
     if (self.isNewline(previous) and !extend) anchor = next;
@@ -1116,7 +1181,7 @@ fn wordBackwardOnce(self: *Editor, extend: bool) void {
             }
         }
         previous = next;
-        next = self.posBackward(next) orelse break;
+        next = self.buffer.posBackward(next) orelse break;
     }
     self.sel = .{ .anchor = anchor, .head = previous };
     self.goal_col = previous.col;
@@ -1310,7 +1375,7 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
     std.debug.assert(count > 0);
     const target = switch (where) {
         .before => self.sel.min(),
-        .after => self.posForwardOrEnd(self.sel.max()),
+        .after => self.buffer.posForwardOrEnd(self.sel.max()),
     };
     if (self.mode == .select) {
         for (0..count) |_| {
