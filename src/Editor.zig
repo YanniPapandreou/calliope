@@ -276,6 +276,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
     // trim whitespace from selections
     else if (key.matches('_', .{})) {
+        self.status.clearRetainingCapacity();
         self.sel.trim(&self.buffer);
         self.goal_col = self.sel.head.col;
     }
@@ -395,6 +396,7 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
     // trim whitespace from selections
     else if (key.matches('_', .{})) {
+        self.status.clearRetainingCapacity();
         self.sel.trim(&self.buffer);
         self.goal_col = self.sel.head.col;
     }
