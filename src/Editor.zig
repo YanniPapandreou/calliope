@@ -909,8 +909,12 @@ const CharClass = enum {
     punct,
 };
 
+/// Choose how word motions group letters and punctuation.
+/// Both kinds retain the same selection, count, and newline handling.
 const WordKind = enum {
+    /// Lowercase `w/e/b`: separate ASCII word bytes from punctuation.
     short,
+    /// Uppercase `W/E/B`: group word bytes and punctuation into one run.
     long,
 };
 
@@ -934,7 +938,12 @@ fn isNewline(self: *Editor, pos: Pos) bool {
     return pos.col == self.buffer.lineLen(pos.row);
 }
 
-/// Report a change in byte class or implicit-newline status between positions.
+/// Report a word boundary between positions, normally adjacent in a motion.
+/// Short words split at any class change; long words split only when entering
+/// or leaving the space class. For example, `o -> .` in `foo.bar` is a short-word
+/// boundary but not a long-word boundary.
+/// Entering or leaving a newline is a boundary for both kinds, even next to
+/// indentation spaces. Motion loops decide which boundaries end a selection.
 fn wordBoundary(self: *Editor, a: Pos, b: Pos, kind: WordKind) bool {
     if (self.isNewline(a) != self.isNewline(b)) return true;
 
@@ -947,7 +956,7 @@ fn wordBoundary(self: *Editor, a: Pos, b: Pos, kind: WordKind) bool {
     };
 }
 
-/// `w`: select to the next word start, stopping at newline boundaries.
+/// `w/W`: select toward the next short/long word start, stopping at newline boundaries.
 fn wordForwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
@@ -981,7 +990,7 @@ fn wordForwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.goal_col = previous.col;
 }
 
-/// Repeat the `w` motion `count` times, optionally retaining the anchor.
+/// Repeat `w/W` for the chosen word kind; `extend` retains the existing anchor.
 fn wordForward(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordForwardOnce(extend, kind);
@@ -1058,7 +1067,7 @@ test "repeated W in select mode selects multiple words including punctuation" {
     try expectSelectedText(&editor, expected);
 }
 
-/// `e`: select to the next word end, skipping initial newline characters.
+/// `e/E`: select to the next short/long word end, skipping initial newlines.
 fn wordEndOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
@@ -1092,7 +1101,7 @@ fn wordEndOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.goal_col = previous.col;
 }
 
-/// Repeat the `e` motion `count` times, optionally retaining the anchor.
+/// Repeat `e/E` for the chosen word kind; `extend` retains the existing anchor.
 fn wordEnd(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordEndOnce(extend, kind);
@@ -1168,7 +1177,7 @@ test "repeated E in select mode selects multiple words including punctuation" {
     try expectSelectedText(&editor, expected);
 }
 
-/// `b`: select to the previous word start, stopping at newline boundaries.
+/// `b/B`: select to the previous short/long word start, stopping at newline boundaries.
 fn wordBackwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
@@ -1202,7 +1211,7 @@ fn wordBackwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.goal_col = previous.col;
 }
 
-/// Repeat the `b` motion `count` times, optionally retaining the anchor.
+/// Repeat `b/B` for the chosen word kind; `extend` retains the existing anchor.
 fn wordBackward(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordBackwardOnce(extend, kind);
