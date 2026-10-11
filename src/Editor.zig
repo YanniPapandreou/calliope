@@ -248,13 +248,22 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // selection over the text they moved across.
     else if (key.matches('w', .{})) {
         const count = try self.parseCount();
-        self.wordForward(false, count);
+        self.wordForward(false, count, .short);
     } else if (key.matches('e', .{})) {
         const count = try self.parseCount();
-        self.wordEnd(false, count);
+        self.wordEnd(false, count, .short);
     } else if (key.matches('b', .{})) {
         const count = try self.parseCount();
-        self.wordBackward(false, count);
+        self.wordBackward(false, count, .short);
+    } else if (key.matches('W', .{})) {
+        const count = try self.parseCount();
+        self.wordForward(false, count, .long);
+    } else if (key.matches('E', .{})) {
+        const count = try self.parseCount();
+        self.wordEnd(false, count, .long);
+    } else if (key.matches('B', .{})) {
+        const count = try self.parseCount();
+        self.wordBackward(false, count, .long);
     }
     // Selections
     else if (key.matches('x', .{})) {
@@ -358,13 +367,22 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     // word motions which extend selections
     else if (key.matches('w', .{})) {
         const count = try self.parseCount();
-        self.wordForward(true, count);
+        self.wordForward(true, count, .short);
     } else if (key.matches('e', .{})) {
         const count = try self.parseCount();
-        self.wordEnd(true, count);
+        self.wordEnd(true, count, .short);
     } else if (key.matches('b', .{})) {
         const count = try self.parseCount();
-        self.wordBackward(true, count);
+        self.wordBackward(true, count, .short);
+    } else if (key.matches('W', .{})) {
+        const count = try self.parseCount();
+        self.wordForward(true, count, .long);
+    } else if (key.matches('E', .{})) {
+        const count = try self.parseCount();
+        self.wordEnd(true, count, .long);
+    } else if (key.matches('B', .{})) {
+        const count = try self.parseCount();
+        self.wordBackward(true, count, .long);
     }
     // selections
     else if (key.matches('x', .{})) {
@@ -891,6 +909,11 @@ const CharClass = enum {
     punct,
 };
 
+const WordKind = enum {
+    short,
+    long,
+};
+
 /// Classify a space, ASCII word byte, or punctuation byte.
 fn classify(ch: u8) CharClass {
     if (ch == ' ') return .space;
@@ -912,12 +935,20 @@ fn isNewline(self: *Editor, pos: Pos) bool {
 }
 
 /// Report a change in byte class or implicit-newline status between positions.
-fn wordBoundary(self: *Editor, a: Pos, b: Pos) bool {
-    return self.classAt(a) != self.classAt(b) or self.isNewline(a) != self.isNewline(b);
+fn wordBoundary(self: *Editor, a: Pos, b: Pos, kind: WordKind) bool {
+    if (self.isNewline(a) != self.isNewline(b)) return true;
+
+    const ca = self.classAt(a);
+    const cb = self.classAt(b);
+
+    return switch (kind) {
+        .short => ca != cb,
+        .long => (ca == .space) != (cb == .space),
+    };
 }
 
 /// `w`: select to the next word start, stopping at newline boundaries.
-fn wordForwardOnce(self: *Editor, extend: bool) void {
+fn wordForwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
     var next = self.buffer.posForward(previous) orelse return;
@@ -934,7 +965,7 @@ fn wordForwardOnce(self: *Editor, extend: bool) void {
 
     const start = next;
     while (true) {
-        const boundary = self.wordBoundary(previous, next) and
+        const boundary = self.wordBoundary(previous, next, kind) and
             (next.col == self.buffer.lineLen(next.row) or self.classAt(next) != .space);
         if (boundary) {
             if (Pos.eql(next, start)) {
@@ -951,9 +982,9 @@ fn wordForwardOnce(self: *Editor, extend: bool) void {
 }
 
 /// Repeat the `w` motion `count` times, optionally retaining the anchor.
-fn wordForward(self: *Editor, extend: bool, count: usize) void {
+fn wordForward(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
     std.debug.assert(count > 0);
-    for (0..count) |_| self.wordForwardOnce(extend);
+    for (0..count) |_| self.wordForwardOnce(extend, kind);
 }
 
 test "repeated w does not select the previous trailing space" {
@@ -995,8 +1026,40 @@ test "repeated w in select mode selects multiple words" {
     try expectSelectedText(&editor, expected);
 }
 
+test "W includes punctuation within a long word" {
+    var editor = try initTestEditor("foo.bar(x) next");
+    defer editor.deinit();
+
+    try simulateKeySequence(&editor, "W");
+
+    try expectSelectedText(&editor, "foo.bar(x) ");
+    try std.testing.expectEqualDeep(Pos{ .col = 10 }, editor.sel.head);
+}
+
+test "W separates punctuation and indentation at newline boundaries" {
+    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    defer editor.deinit();
+
+    const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum ", "{", "    ", "normal,", "    ", "insert,", "    ", "select,", "    ", "goto, ", "// ", "minor" };
+    for (expected) |word| {
+        try editor.handleKey(.{ .codepoint = 'W' });
+        try expectSelectedText(&editor, word);
+    }
+}
+
+test "repeated W in select mode selects multiple words including punctuation" {
+    var editor = try initTestEditor("Hello world from Calliope! This is cool!");
+    defer editor.deinit();
+    const expected = "Hello world from Calliope! ";
+    // enter select mode
+    editor.mode = .select;
+    // press `W` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'W' });
+    try expectSelectedText(&editor, expected);
+}
+
 /// `e`: select to the next word end, skipping initial newline characters.
-fn wordEndOnce(self: *Editor, extend: bool) void {
+fn wordEndOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
     var next = self.buffer.posForward(previous) orelse return;
@@ -1011,7 +1074,7 @@ fn wordEndOnce(self: *Editor, extend: bool) void {
 
     const start = next;
     while (true) {
-        const boundary = self.wordBoundary(previous, next) and
+        const boundary = self.wordBoundary(previous, next, kind) and
             (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
         if (boundary) {
             if (Pos.eql(next, start)) {
@@ -1030,12 +1093,12 @@ fn wordEndOnce(self: *Editor, extend: bool) void {
 }
 
 /// Repeat the `e` motion `count` times, optionally retaining the anchor.
-fn wordEnd(self: *Editor, extend: bool, count: usize) void {
+fn wordEnd(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
     std.debug.assert(count > 0);
-    for (0..count) |_| self.wordEndOnce(extend);
+    for (0..count) |_| self.wordEndOnce(extend, kind);
 }
 
-test "e selects successive word ends as in the recording" {
+test "e selects successive word ends" {
     var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
     defer editor.deinit();
 
@@ -1057,7 +1120,7 @@ test "e from within a word includes the cursor and skips initial blank lines" {
     editor.moveTo(.{ .col = 2 }, false);
     const expected = [_][]const u8{ "pha", "    beta" };
     for (expected) |word| {
-        editor.wordEnd(false, 1);
+        editor.wordEnd(false, 1, .short);
         try expectSelectedText(&editor, word);
     }
 }
@@ -1073,8 +1136,40 @@ test "repeated e in select mode selects multiple words" {
     try expectSelectedText(&editor, expected);
 }
 
+test "E includes punctuation within a long word" {
+    var editor = try initTestEditor("foo.bar(x) next");
+    defer editor.deinit();
+
+    try simulateKeySequence(&editor, "E");
+
+    try expectSelectedText(&editor, "foo.bar(x)");
+    try std.testing.expectEqualDeep(Pos{ .col = 9 }, editor.sel.head);
+}
+
+test "E separates punctuation and indentation at newline boundaries" {
+    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    defer editor.deinit();
+
+    const expected = [_][]const u8{ "pub", " const", " Mode", " =", " enum", " {", "    normal,", "    insert,", "    select,", "    goto,", " //", " minor" };
+    for (expected) |word| {
+        try editor.handleKey(.{ .codepoint = 'E' });
+        try expectSelectedText(&editor, word);
+    }
+}
+
+test "repeated E in select mode selects multiple words including punctuation" {
+    var editor = try initTestEditor("Hello world from Calliope! This is cool!");
+    defer editor.deinit();
+    const expected = "Hello world from Calliope!";
+    // enter select mode
+    editor.mode = .select;
+    // press `E` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'E' });
+    try expectSelectedText(&editor, expected);
+}
+
 /// `b`: select to the previous word start, stopping at newline boundaries.
-fn wordBackwardOnce(self: *Editor, extend: bool) void {
+fn wordBackwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
     self.status.clearRetainingCapacity();
     var previous = self.sel.head;
     var next = self.buffer.posBackward(previous) orelse return;
@@ -1090,7 +1185,7 @@ fn wordBackwardOnce(self: *Editor, extend: bool) void {
 
     const start = next;
     while (true) {
-        const boundary = self.wordBoundary(previous, next) and
+        const boundary = self.wordBoundary(previous, next, kind) and
             (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
         if (boundary) {
             if (Pos.eql(next, start)) {
@@ -1108,12 +1203,12 @@ fn wordBackwardOnce(self: *Editor, extend: bool) void {
 }
 
 /// Repeat the `b` motion `count` times, optionally retaining the anchor.
-fn wordBackward(self: *Editor, extend: bool, count: usize) void {
+fn wordBackward(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
     std.debug.assert(count > 0);
-    for (0..count) |_| self.wordBackwardOnce(extend);
+    for (0..count) |_| self.wordBackwardOnce(extend, kind);
 }
 
-test "b separates words indentation and punctuation as in the recording" {
+test "b separates words indentation and punctuation" {
     var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
     defer editor.deinit();
     // Start on the comma after goto, as in the Helix portion of the cast.
@@ -1130,7 +1225,7 @@ test "b separates words indentation and punctuation as in the recording" {
         try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
     }
     const at_start = editor.sel;
-    editor.wordBackward(false, 1);
+    editor.wordBackward(false, 1, .short);
     try std.testing.expectEqualDeep(at_start, editor.sel);
 }
 
@@ -1140,7 +1235,7 @@ test "b from within a word includes the cursor and skips initial blank lines" {
     editor.moveTo(.{ .row = 2, .col = 6 }, false);
     const expected = [_][]const u8{ "bet", "    ", "alpha" };
     for (expected) |word| {
-        editor.wordBackward(false, 1);
+        editor.wordBackward(false, 1, .short);
         try expectSelectedText(&editor, word);
     }
 }
@@ -1155,6 +1250,61 @@ test "repeated b in select mode after w undoes selections" {
     for (0..4) |_| try editor.handleKey(.{ .codepoint = 'w' });
     // press `b` 4 times
     for (0..4) |_| try editor.handleKey(.{ .codepoint = 'b' });
+    try expectSelectedText(&editor, expected);
+}
+
+test "B includes punctuation within a long word" {
+    var editor = try initTestEditor("foo.bar(x) next");
+    defer editor.deinit();
+    editor.moveTo(.{ .col = 9 }, false);
+
+    try simulateKeySequence(&editor, "B");
+
+    try expectSelectedText(&editor, "foo.bar(x)");
+    try std.testing.expectEqualDeep(Pos{ .col = 0 }, editor.sel.head);
+}
+
+test "B separates words indentation and punctuation" {
+    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    defer editor.deinit();
+    // Start on the comma after goto, as in the Helix portion of the cast.
+    editor.moveTo(.{ .row = 4, .col = 8 }, false);
+
+    const expected = [_][]const u8{
+        "goto,", "    ", "select,", "    ",   "insert,", "    ", "normal,", "    ", "{",
+        "enum ", "= ",   "Mode ",   "const ", "pub ",
+    };
+    for (expected) |word| {
+        try editor.handleKey(.{ .codepoint = 'B' });
+        try expectSelectedText(&editor, word);
+        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
+    }
+    const at_start = editor.sel;
+    editor.wordBackward(false, 1, .long);
+    try std.testing.expectEqualDeep(at_start, editor.sel);
+}
+
+test "B from within a word includes the cursor and skips initial blank lines" {
+    var editor = try initTestEditor("alpha\n\n    beta");
+    defer editor.deinit();
+    editor.moveTo(.{ .row = 2, .col = 6 }, false);
+    const expected = [_][]const u8{ "bet", "    ", "alpha" };
+    for (expected) |word| {
+        editor.wordBackward(false, 1, .long);
+        try expectSelectedText(&editor, word);
+    }
+}
+
+test "repeated B in select mode after W undoes selections" {
+    var editor = try initTestEditor("Hello world from Calliope! This is cool!");
+    defer editor.deinit();
+    const expected = "H";
+    // enter select mode
+    editor.mode = .select;
+    // press `W` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'W' });
+    // press `B` 4 times
+    for (0..4) |_| try editor.handleKey(.{ .codepoint = 'B' });
     try expectSelectedText(&editor, expected);
 }
 
