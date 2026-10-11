@@ -552,9 +552,7 @@ test "insert before a selection keeps original text selected through typing and 
         try editor.handleKey(.{ .codepoint = vaxis.Key.escape });
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqualDeep(before_escape, editor.sel);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings("const st", selected);
+        try expectSelectedText(&editor, "const st");
     }
 }
 
@@ -572,9 +570,7 @@ test "insert tab newline and backspace preserve a multiline selection" {
     const original = editor.sel;
     try editor.handleKey(.{ .codepoint = vaxis.Key.tab });
     try editor.handleKey(.{ .codepoint = vaxis.Key.enter });
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("pha\nbe", selected);
+    try expectSelectedText(&editor, "pha\nbe");
     // Delete the inserted newline, then the four inserted spaces.
     for (0..5) |_| try editor.handleKey(.{ .codepoint = vaxis.Key.backspace });
     try std.testing.expectEqualDeep(original, editor.sel);
@@ -613,13 +609,8 @@ test "ge handles empty last lines and nonempty last lines" {
         .{ .text = "alpha\nbeta\n", .expected = .{ .row = 1 } },
     };
     for (cases) |case| {
-        var editor: Editor = .{
-            .alloc = std.testing.allocator,
-            .io = undefined,
-            .buffer = try .init(std.testing.allocator),
-        };
+        var editor = try initTestEditor(case.text);
         defer editor.deinit();
-        _ = try editor.buffer.insertText(.{}, case.text);
         editor.buffer.modified = false;
         const line_count = editor.buffer.lineCount();
         try editor.handleKey(.{ .codepoint = 'g' });
@@ -726,51 +717,32 @@ fn parseCount(self: *Editor) !usize {
 }
 
 test "count works with h,j,k,l,w,e,b,x in normal mode" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
     const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
     const expected_selections = [_][]const u8{ "w", "e", "i", "e", "from ", "!", "Hello ", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
     for (expected_selections, key_sequences) |expected, sequence| {
         try simulateKeySequence(&editor, sequence);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(expected, selected);
+        try expectSelectedText(&editor, expected);
     }
 }
 
 test "count works with h,j,k,l,w,e,b,x in select mode" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope!\nThis is cool!\nLike really cool!\nYay!");
     const key_sequences = [_][]const u8{ "6l", "5h", "2j", "3k", "3w", "2e", "4b", "3x" };
     const expected_selections = [_][]const u8{ "Hello w", "He", "Hello world from Calliope!\nThis is cool!\nLi", "He", "Hello world from ", "Hello world from Calliope!", "H", "Hello world from Calliope!\nThis is cool!\nLike really cool!\n" };
     // enter select mode
     editor.mode = .select;
     for (expected_selections, key_sequences) |expected, sequence| {
         try simulateKeySequence(&editor, sequence);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(expected, selected);
+        try expectSelectedText(&editor, expected);
     }
 }
 
 test "escape key invalidates count" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello from Calliope!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
     try simulateKeySequence(&editor, "2");
     try std.testing.expectEqual(1, editor.count.items.len);
     try std.testing.expectEqual('2', editor.count.items[0]);
@@ -792,13 +764,8 @@ fn moveTo(self: *Editor, pos: Pos, extend: bool) void {
 }
 
 test "motions dismiss status while ignored startup keys preserve it" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("hello world\nnext line");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "hello world\nnext line");
     try editor.setStatus("opening message", .{});
     try editor.handleKey(.{ .codepoint = vaxis.Key.f3 });
     try std.testing.expectEqualStrings("opening message", editor.status.items);
@@ -883,13 +850,8 @@ fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
 }
 
 test "numeric count moves the requested number of lines" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("one\ntwo\nthree\nfour");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "one\ntwo\nthree\nfour");
 
     try editor.handleKey(.{ .codepoint = '2' });
     try editor.handleKey(.{ .codepoint = 'j' });
@@ -995,32 +957,20 @@ fn wordForward(self: *Editor, extend: bool, count: usize) void {
 }
 
 test "repeated w does not select the previous trailing space" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("pub const Mode = enum {");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {");
 
     const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum " };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'w' });
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
+        try expectSelectedText(&editor, word);
         try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
     }
 }
 
 test "w separates punctuation and indentation at newline boundaries" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
 
     const expected = [_][]const u8{
         "pub ", "const ", "Mode ", "= ",   "enum ",  "{",
@@ -1030,28 +980,19 @@ test "w separates punctuation and indentation at newline boundaries" {
     };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'w' });
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
+        try expectSelectedText(&editor, word);
     }
 }
 
 test "repeated w in select mode selects multiple words" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope! This is cool!");
     const expected = "Hello world from Calliope";
     // enter select mode
     editor.mode = .select;
     // press `w` 4 times
     for (0..4) |_| try editor.handleKey(.{ .codepoint = 'w' });
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings(expected, selected);
+    try expectSelectedText(&editor, expected);
 }
 
 /// `e`: select to the next word end, skipping initial newline characters.
@@ -1095,13 +1036,8 @@ fn wordEnd(self: *Editor, extend: bool, count: usize) void {
 }
 
 test "e selects successive word ends as in the recording" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
 
     const expected = [_][]const u8{
         "pub",        " const", " Mode",      " =",     " enum",      " {",
@@ -1110,47 +1046,31 @@ test "e selects successive word ends as in the recording" {
     };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'e' });
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
+        try expectSelectedText(&editor, word);
         try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
     }
 }
 
 test "e from within a word includes the cursor and skips initial blank lines" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("alpha\n\n    beta ");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "alpha\n\n    beta ");
     editor.moveTo(.{ .col = 2 }, false);
     const expected = [_][]const u8{ "pha", "    beta" };
     for (expected) |word| {
         editor.wordEnd(false, 1);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
+        try expectSelectedText(&editor, word);
     }
 }
 
 test "repeated e in select mode selects multiple words" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope! This is cool!");
     const expected = "Hello world from";
     // enter select mode
     editor.mode = .select;
     // press `e` e times
     for (0..3) |_| try editor.handleKey(.{ .codepoint = 'e' });
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings(expected, selected);
+    try expectSelectedText(&editor, expected);
 }
 
 /// `b`: select to the previous word start, stopping at newline boundaries.
@@ -1194,13 +1114,8 @@ fn wordBackward(self: *Editor, extend: bool, count: usize) void {
 }
 
 test "b separates words indentation and punctuation as in the recording" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
     // Start on the comma after goto, as in the Helix portion of the cast.
     editor.moveTo(.{ .row = 4, .col = 8 }, false);
 
@@ -1211,9 +1126,7 @@ test "b separates words indentation and punctuation as in the recording" {
     };
     for (expected) |word| {
         try editor.handleKey(.{ .codepoint = 'b' });
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
+        try expectSelectedText(&editor, word);
         try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
     }
     const at_start = editor.sel;
@@ -1222,31 +1135,19 @@ test "b separates words indentation and punctuation as in the recording" {
 }
 
 test "b from within a word includes the cursor and skips initial blank lines" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("alpha\n\n    beta");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "alpha\n\n    beta");
     editor.moveTo(.{ .row = 2, .col = 6 }, false);
     const expected = [_][]const u8{ "bet", "    ", "alpha" };
     for (expected) |word| {
         editor.wordBackward(false, 1);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings(word, selected);
+        try expectSelectedText(&editor, word);
     }
 }
 
 test "repeated b in select mode after w undoes selections" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello world from Calliope! This is cool!");
     const expected = "H";
     // enter select mode
     editor.mode = .select;
@@ -1254,9 +1155,7 @@ test "repeated b in select mode after w undoes selections" {
     for (0..4) |_| try editor.handleKey(.{ .codepoint = 'w' });
     // press `b` 4 times
     for (0..4) |_| try editor.handleKey(.{ .codepoint = 'b' });
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings(expected, selected);
+    try expectSelectedText(&editor, expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,12 +1307,8 @@ test "paste in normal mode moves selection to pasted text" {
     _ = try editor.buffer.insertText(.{}, "Hello Calliope");
     try editor.register.appendSlice(editor.alloc, "from ");
     try simulateKeySequence(&editor, "p");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("from ", selected);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("Hello from Calliope", actual_buffer_text);
+    try expectSelectedText(&editor, "from ");
+    try std.testing.expectEqualStrings("Hello from Calliope", editor.buffer.line(0));
 }
 
 test "paste in select mode preserves selected text and returns to normal" {
@@ -1433,9 +1328,7 @@ test "paste in select mode preserves selected text and returns to normal" {
             const original = editor.sel;
             try editor.handleKey(.{ .codepoint = key });
             try std.testing.expectEqual(Mode.normal, editor.mode);
-            const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-            defer editor.alloc.free(selected);
-            try std.testing.expectEqualStrings("Buffer", selected);
+            try expectSelectedText(&editor, "Buffer");
             try std.testing.expectEqual(reverse, Pos.lessThan(editor.sel.head, editor.sel.anchor));
             if (key == 'p') try std.testing.expectEqualDeep(original, editor.sel);
             try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
@@ -1444,21 +1337,12 @@ test "paste in select mode preserves selected text and returns to normal" {
 }
 
 test "count works with paste (p)" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("const x = 42;");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "const x = 42;");
     try simulateKeySequence(&editor, "ey3p");
     const expected_selection = "constconstconst";
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings(expected_selection, selected);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("constconstconstconst x = 42;", actual_buffer_text);
+    try expectSelectedText(&editor, expected_selection);
+    try std.testing.expectEqualStrings("constconstconstconst x = 42;", editor.buffer.line(0));
 }
 
 test "count works with paste (p) in select mode and preserves original selection" {
@@ -1479,34 +1363,21 @@ test "count works with paste (p) in select mode and preserves original selection
         try simulateKeySequence(&editor, "3p");
 
         try std.testing.expectEqualDeep(original, editor.sel);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings("Buffer", selected);
-        const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual_buffer_text);
-        try std.testing.expectEqualStrings("const Buffernewnewnew = value;", actual_buffer_text);
+        try expectSelectedText(&editor, "Buffer");
+        try std.testing.expectEqualStrings("const Buffernewnewnew = value;", editor.buffer.line(0));
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
     }
 }
 
 test "count works with paste (P)" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("const x = 42;");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "const x = 42;");
     try simulateKeySequence(&editor, "ey3P");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("constconstconst", selected);
+    try expectSelectedText(&editor, "constconstconst");
     try std.testing.expectEqualDeep(Pos{ .col = 0 }, editor.sel.anchor);
     try std.testing.expectEqualDeep(Pos{ .col = 14 }, editor.sel.head);
-    const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-    defer editor.alloc.free(actual_buffer_text);
-    try std.testing.expectEqualStrings("constconstconstconst x = 42;", actual_buffer_text);
+    try std.testing.expectEqualStrings("constconstconstconst x = 42;", editor.buffer.line(0));
     try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
 }
 
@@ -1530,12 +1401,8 @@ test "count works with paste (P) in select mode and preserves original selection
         try simulateKeySequence(&editor, "3P");
 
         try std.testing.expectEqualDeep(expected_selection, editor.sel);
-        const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-        defer editor.alloc.free(selected);
-        try std.testing.expectEqualStrings("Buffer", selected);
-        const actual_buffer_text = try editor.buffer.lines.items[0].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual_buffer_text);
-        try std.testing.expectEqualStrings("const newnewnewBuffer = value;", actual_buffer_text);
+        try expectSelectedText(&editor, "Buffer");
+        try std.testing.expectEqualStrings("const newnewnewBuffer = value;", editor.buffer.line(0));
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqual(@as(usize, 0), editor.count.items.len);
     }
@@ -1557,44 +1424,26 @@ fn openBelow(self: *Editor, count: usize) !void {
 }
 
 test "o opens a new line below" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello from Calliope!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
     try simulateKeySequence(&editor, "o");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("\n", selected);
+    try expectSelectedText(&editor, "\n");
     try std.testing.expectEqual(2, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "Hello from Calliope!", "" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
 test "count with o opens several new lines below" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello from Calliope!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
     try simulateKeySequence(&editor, "3o");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("\n", selected);
+    try expectSelectedText(&editor, "\n");
     try std.testing.expectEqual(4, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "Hello from Calliope!", "", "", "" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
@@ -1610,44 +1459,26 @@ fn openAbove(self: *Editor, count: usize) !void {
 }
 
 test "O opens a new line above" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello from Calliope!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
     try simulateKeySequence(&editor, "O");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("\n", selected);
+    try expectSelectedText(&editor, "\n");
     try std.testing.expectEqual(2, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "", "Hello from Calliope!" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
 test "count with O opens several new lines above" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-    };
+    var editor = try initTestEditor("Hello from Calliope!");
     defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "Hello from Calliope!");
     try simulateKeySequence(&editor, "3O");
-    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
-    defer editor.alloc.free(selected);
-    try std.testing.expectEqualStrings("\n", selected);
+    try expectSelectedText(&editor, "\n");
     try std.testing.expectEqual(4, editor.buffer.lineCount());
     const expected_lines = [_][]const u8{ "", "", "", "Hello from Calliope!" };
     for (expected_lines, 0..) |expected, i| {
-        const actual = try editor.buffer.lines.items[i].toOwnedSlice(editor.alloc);
-        defer editor.alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
     }
 }
 
@@ -1849,4 +1680,24 @@ fn simulateKeySequence(editor: *Editor, sequence: []const u8) !void {
     for (sequence) |key| {
         try editor.handleKey(.{ .codepoint = key });
     }
+}
+
+/// Create a normal-mode test editor with text and a collapsed selection at the start.
+/// Tests that exercise file I/O must provide an I/O context separately.
+fn initTestEditor(text: []const u8) !Editor {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    errdefer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, text);
+    return editor;
+}
+
+/// Compare the complete inclusive selection, including selected newlines.
+fn expectSelectedText(editor: *const Editor, expected: []const u8) !void {
+    const selected = try editor.buffer.copyRange(editor.sel.min(), editor.sel.max(), editor.alloc);
+    defer editor.alloc.free(selected);
+    try std.testing.expectEqualStrings(expected, selected);
 }
