@@ -1,0 +1,185 @@
+# Calliope: commands, edits, and undo refactoring guide
+
+## Scope and goals
+
+Preserve today's editing behavior while making changes independent of physical keys, recordable for undo, and independent of text storage. Migrate incrementally; keep the line-array buffer until the edit contract and tests are stable.
+
+Inspected the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). This is a proposed design, not a code change; snippets are illustrative Zig-shaped interfaces.
+
+Current foundations:
+
+- `Selection` is inclusive and directional; equal endpoints select one character, with EOF requiring special treatment.
+- `Pos` uses rows and **byte** columns. Newlines are implicit between stored lines; the last line-end is EOF, not a newline.
+- `insertText` returns the position after insertion. `deleteRange` and `copyRange` take inclusive endpoints.
+- `posAfterInsertion` and `posAfterDeletion` already remap positions. Editing is spread across typing, backspace, paste, replacement, and line opening.
+- There is no undo history in these two files. `replaceText` writes a byte directly and does not set `modified`.
+
+## Architecture and responsibilities
+
+```text
+terminal key/text → mode-aware keybinding resolver → typed editor command
+                                                    ↓
+                                       command behavior + transaction
+                                                    ↓
+                                      applyEdit(start, end, replacement)
+                                                    ↓
+                                         buffer range replacement
+```
+
+**Keybindings** resolve keys, modifiers, prefixes, and counts. They contain no text mutation or selection policy. Keep insert-mode text events separate from shortcuts: `key.text` can contain more than one byte.
+
+**Commands** implement behavior: delete and yank, paste direction/count, entering modes, auto-pair decisions, and final selection. Start by extracting the behavior currently embedded in key handlers into methods; a typed dispatcher can follow without blocking the edit refactor.
+
+**`applyEdit`** validates one range, captures the removed bytes, performs replacement, records the edit when enabled, and returns its inserted endpoint plus a position mapping. It should not unconditionally collapse the selection or choose a mode. Commands apply their selection policy using that mapping.
+
+**Buffer** owns storage, traversal, slicing, and atomic replacement. It knows nothing about terminal keys, yank registers, modes, or undo grouping. Its low-level mutators become implementation details after migration.
+
+## One range contract: `[start, end)`
+
+```zig
+// Proposed contract, not a drop-in implementation.
+fn applyEdit(self: *Editor, start: Pos, end: Pos,
+             replacement: []const u8) !EditResult;
+// EditResult includes inserted_end and the edit's position mapping.
+```
+
+`start` is included; `end` is excluded. Require valid positions with `start <= end`; reject invalid/reversed internal edit ranges instead of silently clamping. Commands normalize an inclusive selection using `min()`/`max()` before conversion. EOF is `(last_row, lineLen(last_row))` and is a valid boundary.
+
+- Equal endpoints insert without removing anything.
+- Empty replacement deletes the range.
+- Nonempty range and replacement replace text.
+- Empty range plus empty replacement is a no-op: no history entry and no dirty-state change.
+
+For an inclusive selection, use `start = sel.min()` and `end = buffer.posForwardOrEnd(sel.max())`. At EOF the endpoint remains EOF; never invent an extra character.
+
+### Adapter for existing inclusive deletion
+
+For a validated, nonempty half-open range, compute the inclusive last byte **before changing the buffer**:
+
+```zig
+if (!Pos.eql(start, end)) {
+    const last = buffer.posBackward(end) orelse return error.InvalidRange;
+    try buffer.deleteRange(start, last);
+}
+const inserted_end = try buffer.insertText(start, replacement);
+```
+
+This illustrates endpoint conversion only. Delete-then-insert is **not failure-atomic** and must not be the final production implementation. Skip insertion when replacement is empty, and implement atomic replacement before claiming error safety.
+
+Do not calculate `end.col - 1`: at `(next_row, 0)`, the predecessor is the previous row's implicit newline. For `"one\ntwo"`, deleting `[(0,3), (1,0))` maps to inclusive `[(0,3), (0,3)]` and produces `"onetwo"`.
+
+Add an exact half-open `sliceRange` for history. Existing `copyRange` appends `\n` when its inclusive endpoint reaches a line end, even on the final line where `byteAt` returns null. Keep any established yank behavior as an explicit command policy; history must store only actual bytes, never that synthetic EOF newline.
+
+### Examples
+
+Each example starts independently with `"hello"`; row defaults to zero.
+
+```zig
+// Insert: hello → hello!, inserted_end = (0,6)
+try editor.applyEdit(.{ .col = 5 }, .{ .col = 5 }, "!");
+
+// Delete: hello → ho, inserted_end = (0,1)
+try editor.applyEdit(.{ .col = 1 }, .{ .col = 4 }, "");
+
+// Replace: hello → hio, inserted_end = (0,2)
+try editor.applyEdit(.{ .col = 1 }, .{ .col = 4 }, "i");
+
+// Multiline insertion at (0,2): heA\nBllo, inserted_end = (1,1)
+try editor.applyEdit(.{ .col = 2 }, .{ .col = 2 }, "A\nB");
+```
+
+## Preserve selections and auto-pairs
+
+Keep inclusive UI selections; only mutation ranges need to become half-open. For replacement, map positions through deletion `[start,end)` and then insertion `[start,inserted_end)`. The existing helpers provide the starting implementation. Define boundary affinity explicitly: the current insertion helper moves a position exactly at `start` after inserted text.
+
+Command-specific policies must remain visible:
+
+- `insertBytes`: remap anchor, move head to inserted end, update `goal_col`. Preserve original selected text while typing before a selection, including reverse selections and multiline inserts. Insert-mode Escape currently changes mode without collapsing it.
+- Backspace: ordinary deletion is `[prev,head)`; empty matching pairs delete `[prev,forward(head))`. Remap anchor and move head to `prev`; beginning-of-buffer is a no-op.
+- Normal paste selects inserted text; select-mode paste remaps both endpoints to preserve the original selected text. Preserve the current repeated-insertion order and mode transitions.
+- Register replacement preserves original selection direction; an empty register currently still permits deletion through the existing composite operation.
+- Auto-pair decisions inspect original neighbors. Brackets and symmetric quotes have different alphanumeric rules. Insert the opener and closer atomically, leave the cursor between them, and remap the anchor exactly as current behavior requires. One returned insertion endpoint is not automatically the desired cursor.
+
+Capture these behaviors in tests before replacing helpers. Avoid a generic “every edit collapses the selection” rule.
+
+## Incremental migration checklist
+
+- [ ] Establish baseline tests and audit **all** production mutations: calls to `insertText`, `insertSlice`, `splitLine`, `deleteRange`, `replaceText`, and writes to `lines.items`/line bytes. Search the whole repository, not just these two files.
+- [ ] Add range validation, exact slicing, half-open adapter tests, and atomic buffer replacement; keep existing buffer methods during transition.
+- [ ] Introduce `applyEdit` without history first. Migrate `insertBytes`; Enter and Tab already feed it through `insertKey`.
+- [ ] Migrate `insertTypedText` to one atomic pair insertion or a guaranteed atomic transaction. Migrate `backspace` and `backspaceEnd` range conversion.
+- [ ] Migrate `deleteSelection`, preserving optional yank and selection collapse; extract change-selection behavior (`c`) into a command rather than leaving its mode transition in key handlers.
+- [ ] Migrate both branches of `paste`, including counts. Make a counted paste one transaction; guard count/size overflow.
+- [ ] Migrate `replaceSelectionWithRegister` to one replacement, with directional selection preserved.
+- [ ] Migrate `openBelow`/`openAbove` from `splitLine` to newline insertion at line end/start, preserving counts and the different final cursor positions.
+- [ ] Migrate `replaceKey` into a fallible command and propagate errors through `handleKey`. Define replacement over selected newlines/EOF explicitly: direct `replaceText` indexing is unsafe there. Preserve line breaks by default unless changing them is intentional; retain one transaction for the whole selection.
+- [ ] Audit document loading separately: `open`/`loadFile` establish a new document baseline and clear history. Path/status/register/count/command-line changes are not text edits. Saving establishes the clean revision.
+- [ ] Extract remaining key-handler behavior into commands, then route default bindings through dispatch. Test setup may still initialize buffers directly; loading and storage internals are explicit exceptions.
+- [ ] Add history once every user text mutation crosses the edit boundary. Repeat the mutation audit to catch bypasses and centralize dirty-state updates.
+
+## Tests and configurable keybindings
+
+Move most behavioral tests to command calls. Existing methods are private; same-file Zig tests can call them without making everything public. Construct text, mode, selection, and register explicitly; assert full text, anchor/head direction, mode, `goal_col`, register effects, and dirty state.
+
+Keep separate layers:
+
+| Tests | Verify |
+| --- | --- |
+| Buffer/edit contract | Range replacement, newline/EOF boundaries, exact removed bytes, allocation failure |
+| Direct command | Delete/yank, paste counts, replacement, pairing, selection/mode policies |
+| Binding resolver | Mode, modifiers, counts, prefixes, default/custom mapping |
+| Keypress integration | Representative complete workflows through `handleKey` |
+
+Retain `simulateKeySequence` coverage for count parsing, `g` prefixes, temporary replace mode, select/insert/Escape workflows, and default bindings. Its byte-only helper cannot fully represent modifier or `key.text` events; use explicit `vaxis.Key` events for those cases. Avoid converting every test mechanically or deleting all end-to-end coverage.
+
+Use a payload-bearing union rather than a parameterless enum for dispatch:
+
+```zig
+const Command = union(enum) {
+    delete_selection: struct { yank_first: bool },
+    paste: struct { where: Where, count: usize },
+    insert_text: []const u8,
+    backspace,
+    open_below: usize,
+    undo,
+    redo,
+    // Include motions, selection operations, and mode transitions too.
+};
+fn execute(self: *Editor, command: Command) !void;
+```
+
+Default bindings resolve to these commands first; configuration later supplies mode-specific mappings to the same command identifiers. Validate names, arguments, conflicts, and prefix ambiguity when loading configuration. Consume counts once before execution; preserve current zero/absent-count behavior. Borrow text only for synchronous dispatch; queued commands must own their payload.
+
+## Undo/redo transactions and rope migration
+
+Record each successful edit as owned `removed`/`inserted` bytes plus its start and old/new endpoints. A transaction owns ordered edits and before/after selection snapshots, including direction and `goal_col`; define mode restoration explicitly. Keep register restoration as a deliberate policy rather than an accidental consequence of replaying commands.
+
+Begin with one transaction per command: pairing, pair backspace, counted paste/open, and register replacement each undo in one step. Then optionally coalesce contiguous insert-mode typing. Break grouping on motion, mode exit, paste, or an unrelated command; choose whether `c` deletion and following typing share an insert-session transaction and test that choice.
+
+- Undo replays inverse edits in **reverse** order, replacing each inserted span with removed bytes, then restores the before snapshot.
+- Redo replays forward edits in original order, then restores the after snapshot.
+- Replay uses atomic edits with history recording disabled; it never re-executes key handlers, auto-pair logic, or yank behavior.
+- Move history entries between stacks only after successful replay. A failed multi-edit replay must leave the document and stacks unchanged.
+- A committed new edit after undo clears redo; no-op commands do not. Track document revision identity and a saved revision so undoing back to the saved document clears `modified`. Saving must close any coalescing group.
+
+Keep this interface storage-independent. A later rope can implement validation, exact slicing, replacement, and position/offset conversion behind Buffer. Remove command dependence on line-array internals first. Preserve byte-position semantics during that migration; Unicode/grapheme movement is a separate change. Reuse the same contract and command tests against both storage backends before switching.
+
+## Edge cases and allocation/error safety
+
+Cover empty buffers (always at least one line), EOF-only selection, missing/final/repeated trailing newlines, empty middle lines, reversed and multiline selections, deleting only a newline or the entire document, insertion at EOF, empty replacement/register, large counts, and non-ASCII input. Byte columns are not display columns or grapheme indices; avoid unchecked `u8` casts of arbitrary key codepoints.
+
+Current multiline `insertText` can commit earlier chunks before a later allocation fails. `deleteRange` can shrink the first line before a failing tail append; it also sets `modified` before success. `loadFile` discards old contents before all replacement allocations succeed. These are reasons to introduce an explicit atomic contract, not guarantees supplied by existing methods.
+
+For a practical first implementation, stage replacement lines and required history/register storage before publishing changes; swapping staged storage is easier to reason about than fallible rollback. A full temporary buffer is acceptable initially, with its memory cost documented; optimize to affected-line staging later. Do not retain line pointers across list reallocations. Copy replacement text if it aliases mutable buffer storage. Use `errdefer` for staged allocations and owned history bytes.
+
+Reserve history capacity and capture exact old bytes **before** mutation. Publish buffer, history, selection, register, and dirty-state changes only when all required work succeeds. Best-effort rollback that itself allocates is insufficient. Distinguish a post-commit status-message failure from an edit failure, so callers cannot retry an already committed edit unknowingly. Test allocation failures at every allocation point, including compound commands and history replay, and check for leaks.
+
+## Acceptance criteria
+
+- Every user text mutation goes through `applyEdit`; remaining direct buffer mutations are documented storage/loading/test setup exceptions.
+- Half-open endpoints work across newlines and EOF; exact history slices round-trip without adding a final newline.
+- Existing selection direction, insert Escape, paste, counts, auto-pair, and cursor behavior are preserved or changed explicitly with tests.
+- Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
+- Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
+- Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. This guide was checked against source; repository tests were not run and repository code was not edited.

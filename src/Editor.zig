@@ -1813,6 +1813,48 @@ fn insertBytes(self: *Editor, text: []const u8) !void {
     self.goal_col = end.col;
 }
 
+test "insertBytes preserves a reversed selection when typing before it" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+
+    editor.mode = .insert;
+    editor.sel = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    editor.goal_col = 1;
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("XY");
+
+    try std.testing.expectEqualStrings("hXYello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 5 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, editor.sel.head);
+    try std.testing.expectEqual(@as(usize, 3), editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+    try expectSelectedText(&editor, "ell");
+}
+
+test "insertBytes preserves a reversed selection through multiline insertion" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+
+    editor.mode = .insert;
+    editor.sel = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    editor.goal_col = 1;
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("X\nY");
+
+    try std.testing.expectEqual(2, editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("hX", editor.buffer.line(0));
+    try std.testing.expectEqualStrings("Yello", editor.buffer.line(1));
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 3 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 1 }, editor.sel.head);
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+    try expectSelectedText(&editor, "ell");
+}
+
 test "typing with a collapsed insert selection keeps it collapsed" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,

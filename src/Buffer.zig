@@ -111,6 +111,82 @@ pub fn clamp(self: *const Buffer, pos: Pos) Pos {
     return .{ .row = row, .col = @min(pos.col, self.lineLen(row)) };
 }
 
+/// Check whether a position is a valid boundary, including line ends and EOF.
+pub fn isValidPos(self: *const Buffer, pos: Pos) bool {
+    if (pos.row >= self.lineCount()) return false;
+    return pos.col <= self.lineLen(pos.row);
+}
+
+test "isValidPos accepts text boundaries and rejects out of bounds positions" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    try std.testing.expect(buf.isValidPos(.{}));
+
+    const text = "hello";
+    _ = try buf.insertText(.{}, text);
+
+    for (0..text.len + 1) |i| {
+        try std.testing.expect(buf.isValidPos(.{ .col = i }));
+    }
+    try std.testing.expect(!buf.isValidPos(.{ .col = text.len + 1 }));
+    try std.testing.expect(!buf.isValidPos(.{ .row = 1 }));
+}
+
+/// Validate a half-open edit range. Equal endpoints allow insertion.
+pub fn validateRange(self: *const Buffer, start: Pos, end: Pos) !void {
+    if (!self.isValidPos(start) or !self.isValidPos(end)) {
+        return error.InvalidRange;
+    }
+
+    if (end.lessThan(start)) {
+        return error.InvalidRange;
+    }
+}
+
+test "validateRange accepts ordered boundaries and rejects invalid ranges" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    const text = "hello";
+    _ = try buf.insertText(.{}, text);
+
+    try buf.validateRange(.{ .col = 1 }, .{ .col = 4 });
+    try buf.validateRange(.{ .col = text.len }, .{ .col = text.len });
+
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.validateRange(.{ .col = 4 }, .{ .col = 1 }),
+    );
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.validateRange(.{}, .{ .col = text.len + 1 }),
+    );
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.validateRange(.{ .row = 1 }, .{ .row = 1 }),
+    );
+}
+
+test "validateRange works for multiline text" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "one\ntwo");
+
+    try buf.validateRange(.{ .col = 3 }, .{ .row = 1 });
+    try buf.validateRange(.{}, .{ .row = 1, .col = 3 });
+    try buf.validateRange(.{ .row = 1, .col = 3 }, .{ .row = 1, .col = 3 });
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.validateRange(.{ .row = 1 }, .{ .col = 3 }),
+    );
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.validateRange(.{ .col = 4 }, .{ .row = 1 }),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Character/byte/grapheme access
 // ---------------------------------------------------------------------------
@@ -397,13 +473,16 @@ test "delete a whole line including its newline" {
 // Range copying
 // ---------------------------------------------------------------------------
 
-/// Copy the inclusive range [start, end] into a newly allocated string.
+/// Copy the half-open range [start, end) into a newly allocated string.
 /// Newlines are included where the range crosses line ends.
 /// The caller owns the returned slice and must free it with `alloc`.
-pub fn copyRange(self: *const Buffer, a: Pos, b: Pos, alloc: std.mem.Allocator) ![]u8 {
-    var start = self.clamp(a);
-    var end = self.clamp(b);
-    if (Pos.lessThan(end, start)) std.mem.swap(Pos, &start, &end);
+pub fn sliceRange(self: *const Buffer, start: Pos, end: Pos, alloc: std.mem.Allocator) ![]u8 {
+    try self.validateRange(start, end);
+
+    if (start.row == end.row) {
+        const bytes = self.line(start.row)[start.col..end.col];
+        return alloc.dupe(u8, bytes);
+    }
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -411,10 +490,94 @@ pub fn copyRange(self: *const Buffer, a: Pos, b: Pos, alloc: std.mem.Allocator) 
     var row = start.row;
     while (row <= end.row) : (row += 1) {
         const l = self.line(row);
-        const from = if (row == start.row) start.col else 0;
-        const to = if (row == end.row) @min(end.col + 1, l.len) else l.len;
+        try out.appendSlice(alloc, l);
+        if (row < end.row or end.col >= l.len) {
+            try out.append(alloc, '\n');
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "sliceRange works for ranges on the same row" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    const Range = struct {
+        start: usize,
+        end: usize,
+    };
+    const expected_slices = [_][]const u8{ "ell", "hello", "" };
+    const ranges = [_]Range{ .{ .start = 1, .end = 4 }, .{ .start = 0, .end = 5 }, .{ .start = 5, .end = 5 } };
+    for (expected_slices, ranges) |expected, range| {
+        const slice = try buf.sliceRange(.{ .col = range.start }, .{ .col = range.end }, alloc);
+        defer alloc.free(slice);
+        try std.testing.expectEqualStrings(expected, slice);
+    }
+
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.sliceRange(.{ .col = 4 }, .{ .col = 1 }, alloc),
+    );
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.sliceRange(.{ .col = 0 }, .{ .col = 6 }, alloc),
+    );
+    try std.testing.expect(!buf.modified);
+    try std.testing.expectEqualStrings("hello", buf.line(0));
+}
+
+test "sliceRange works for ranges across multiple rows" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "one\ntwo\nthree");
+    buf.modified = false;
+
+    const Range = struct {
+        start: Pos,
+        end: Pos,
+    };
+    const expected_slices = [_][]const u8{ "ne\ntwo\nth", "\n", "one\ntwo\nthree" };
+    const ranges = [_]Range{
+        .{ .start = .{ .col = 1 }, .end = .{ .row = 2, .col = 2 } },
+        .{ .start = .{ .col = 0 }, .end = .{ .row = 1 } },
+        .{ .start = .{}, .end = .{ .row = 2, .col = 5 } },
+    };
+    for (expected_slices, ranges) |expected, range| {
+        const slice = try buf.sliceRange(.{ .col = range.start }, .{ .col = range.end }, alloc);
+        defer alloc.free(slice);
+        try std.testing.expectEqualStrings(expected, slice);
+    }
+
+    try std.testing.expect(!buf.modified);
+    try std.testing.expectEqualStrings("one", buf.line(0));
+    try std.testing.expectEqualStrings("two", buf.line(1));
+    try std.testing.expectEqualStrings("three", buf.line(2));
+}
+
+/// Copy the inclusive range [start, end] into a newly allocated string.
+/// Newlines are included where the range crosses line ends.
+/// The caller owns the returned slice and must free it with `alloc`.
+pub fn copyRange(self: *const Buffer, start: Pos, end: Pos, alloc: std.mem.Allocator) ![]u8 {
+    var start_pos = self.clamp(start);
+    var end_pos = self.clamp(end);
+    if (Pos.lessThan(end_pos, start_pos)) std.mem.swap(Pos, &start_pos, &end_pos);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var row = start_pos.row;
+    while (row <= end_pos.row) : (row += 1) {
+        const l = self.line(row);
+        const from = if (row == start_pos.row) start_pos.col else 0;
+        const to = if (row == end_pos.row) @min(end_pos.col + 1, l.len) else l.len;
         if (from < to) try out.appendSlice(alloc, l[from..to]);
-        const newline_included = row < end.row or end.col >= l.len;
+        const newline_included = row < end_pos.row or end_pos.col >= l.len;
         if (newline_included) try out.append(alloc, '\n');
     }
     return out.toOwnedSlice(alloc);
