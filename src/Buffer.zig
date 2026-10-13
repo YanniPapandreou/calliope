@@ -537,15 +537,15 @@ test "replaceRange can delete entire document" {
 }
 
 test "replaceRange gracefully handles allocation failures" {
-    var failing_allocator_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var buf = try Buffer.init(failing_allocator_state.allocator());
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var buf = try Buffer.init(failing_alloc_state.allocator());
     defer buf.deinit();
 
     _ = try buf.insertText(.{}, "hello");
     buf.modified = false;
 
     // this makes the next allocation fail
-    failing_allocator_state.fail_index = failing_allocator_state.alloc_index;
+    failing_alloc_state.fail_index = failing_alloc_state.alloc_index;
     try std.testing.expectError(
         error.OutOfMemory,
         buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "X\nY"),
@@ -554,6 +554,62 @@ test "replaceRange gracefully handles allocation failures" {
     try std.testing.expectEqual(1, buf.lineCount());
     try std.testing.expectEqualStrings("hello", buf.line(0));
     try std.testing.expect(!buf.modified);
+}
+
+test "replaceRange preserves buffer state at every allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+        var buf = try Buffer.init(alloc);
+        defer buf.deinit();
+        _ = try buf.insertText(.{}, "hello");
+        buf.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "X\nY")) |pos| {
+            // Success: pos is the returned Pos
+            try std.testing.expectEqual(2, buf.lineCount());
+            try std.testing.expectEqualStrings("hX", buf.line(0));
+            try std.testing.expectEqualStrings("Yo", buf.line(1));
+            try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 1 }, pos);
+            try std.testing.expect(buf.modified);
+            break;
+        } else |err| {
+            // Failure: err is the returned error.
+            try std.testing.expectEqual(1, buf.lineCount());
+            try std.testing.expectEqualStrings("hello", buf.line(0));
+            try std.testing.expect(!buf.modified);
+            if (err != error.OutOfMemory) return err;
+        }
+    }
+}
+
+test "replaceRange preserves buffer path" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+    try buf.setPath("example.txt");
+
+    _ = try buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "XY");
+    try std.testing.expectEqualStrings("example.txt", buf.path.?);
+}
+
+test "replaceRange can replace text borrowed from buffer itself" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    // borrow slice containing "ell" from buf.line(0)
+    const text = buf.line(0)[1..4];
+    const pos = try buf.replaceRange(.{ .col = 5 }, .{ .col = 5 }, text);
+
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("helloell", buf.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 8 }, pos);
 }
 
 /// Replace text at `pos` by `text`.
