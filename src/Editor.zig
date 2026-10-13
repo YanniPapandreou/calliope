@@ -622,6 +622,11 @@ fn backspace(self: *Editor) !void {
 fn insertTypedText(self: *Editor, text: []const u8) !void {
     // Inspect the original neighbors before inserting the opening character.
     const closing = self.autoPairClosing(text);
+    if (closing == null) {
+        try self.insertBytes(text);
+        return;
+    }
+
     try self.insertBytes(text);
     if (closing) |byte| {
         const cursor = self.sel.head;
@@ -1838,6 +1843,38 @@ fn insertBytes(self: *Editor, text: []const u8) !void {
     self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
     self.sel.head = end;
     self.goal_col = end.col;
+}
+
+test "insertBytes preserves editor state when editing fails" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var editor: Editor = .{
+        .alloc = failing_alloc_state.allocator(),
+        .io = undefined,
+        .buffer = try .init(failing_alloc_state.allocator()),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "hello");
+    const mode: Mode = .insert;
+    const sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    const goal_col: usize = 1;
+    editor.mode = .insert;
+    editor.sel = sel;
+    editor.goal_col = goal_col;
+    editor.buffer.modified = false;
+
+    failing_alloc_state.fail_index = failing_alloc_state.alloc_index;
+
+    try std.testing.expectError(
+        error.OutOfMemory,
+        editor.insertBytes("XY"),
+    );
+
+    try std.testing.expectEqual(1, editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(sel, editor.sel);
+    try std.testing.expectEqual(mode, editor.mode);
+    try std.testing.expectEqual(goal_col, editor.goal_col);
+    try std.testing.expect(!editor.buffer.modified);
 }
 
 test "insertBytes preserves a reversed selection when typing before it" {
