@@ -373,6 +373,189 @@ pub fn insertText(self: *Buffer, pos: Pos, text: []const u8) !Pos {
 // Text replacement
 // ---------------------------------------------------------------------------
 
+/// Replace the text in the buffer in the half-open range [start, end) with the
+/// the replacement text `text`. Returns the position just after the inserted text.
+pub fn replaceRange(self: *Buffer, start: Pos, end: Pos, text: []const u8) !Pos {
+    try self.validateRange(start, end);
+
+    if (start.eql(end) and text.len == 0) return start;
+
+    const last_row = self.lineCount() - 1;
+    const eof_pos: Pos = .{ .col = self.line(last_row).len, .row = last_row };
+
+    const prefix = try self.sliceRange(.{}, start, self.alloc);
+    defer self.alloc.free(prefix);
+    const suffix = try self.sliceRange(end, eof_pos, self.alloc);
+    defer self.alloc.free(suffix);
+
+    var temp_buf = try Buffer.init(self.alloc);
+    defer temp_buf.deinit();
+
+    const after_prefix = try temp_buf.insertText(.{}, prefix);
+    const after_replacement = try temp_buf.insertText(after_prefix, text);
+    _ = try temp_buf.insertText(after_replacement, suffix);
+
+    std.mem.swap(std.ArrayList(Line), &self.lines, &temp_buf.lines);
+    self.modified = true;
+    return after_replacement;
+}
+
+test "replaceRange works for empty replacement in empty buffer" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{}, .{}, "");
+    try std.testing.expectEqualDeep(Pos{}, pos);
+    try std.testing.expect(!buf.modified);
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("", buf.line(0));
+}
+
+test "replaceRange works for empty replacement at EOF in non-empty buffer" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{ .col = 5 }, .{ .col = 5 }, "");
+    try std.testing.expectEqualDeep(Pos{ .col = 5 }, pos);
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("hello", buf.line(0));
+    try std.testing.expect(!buf.modified);
+}
+
+test "replaceRange errors with error.InvalidRange for invalid equal endpoints with empty replacement" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    try std.testing.expectError(
+        error.InvalidRange,
+        buf.replaceRange(.{ .col = 6 }, .{ .col = 6 }, ""),
+    );
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("hello", buf.line(0));
+    try std.testing.expect(!buf.modified);
+}
+
+test "replaceRange works in simple replacement case" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "XY");
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("hXYo", buf.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, pos);
+    try std.testing.expect(buf.modified);
+}
+
+test "replaceRange works in insertion case" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{ .col = 5 }, .{ .col = 5 }, "!");
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("hello!", buf.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 6 }, pos);
+    try std.testing.expect(buf.modified);
+}
+
+test "replaceRange works in deletion case" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "");
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("ho", buf.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, pos);
+    try std.testing.expect(buf.modified);
+}
+
+test "replaceRange works in deletion case across newline boundaries" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "one\ntwo");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{ .col = 3 }, .{ .row = 1 }, "");
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("onetwo", buf.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, pos);
+    try std.testing.expect(buf.modified);
+}
+
+test "replaceRange works in insertion case which adds a new line" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "X\nY");
+    try std.testing.expectEqual(2, buf.lineCount());
+    try std.testing.expectEqualStrings("hX", buf.line(0));
+    try std.testing.expectEqualStrings("Yo", buf.line(1));
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 1 }, pos);
+    try std.testing.expect(buf.modified);
+}
+
+test "replaceRange can delete entire document" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "one\ntwo\n");
+    buf.modified = false;
+
+    const pos = try buf.replaceRange(.{}, .{ .row = 2 }, "");
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("", buf.line(0));
+    try std.testing.expectEqualDeep(Pos{}, pos);
+    try std.testing.expect(buf.modified);
+}
+
+test "replaceRange gracefully handles allocation failures" {
+    var failing_allocator_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var buf = try Buffer.init(failing_allocator_state.allocator());
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "hello");
+    buf.modified = false;
+
+    // this makes the next allocation fail
+    failing_allocator_state.fail_index = failing_allocator_state.alloc_index;
+    try std.testing.expectError(
+        error.OutOfMemory,
+        buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "X\nY"),
+    );
+
+    try std.testing.expectEqual(1, buf.lineCount());
+    try std.testing.expectEqualStrings("hello", buf.line(0));
+    try std.testing.expect(!buf.modified);
+}
+
 /// Replace text at `pos` by `text`.
 pub fn replaceText(self: *Buffer, pos: Pos, text: u8) void {
     const clamped = self.clamp(pos);
@@ -497,7 +680,7 @@ pub fn sliceRange(self: *const Buffer, start: Pos, end: Pos, alloc: std.mem.Allo
         } else {
             try out.appendSlice(alloc, l);
         }
-        if (row < end.row or end.col > l.len) {
+        if (row < end.row) {
             try out.append(alloc, '\n');
         }
     }
@@ -564,6 +747,36 @@ test "sliceRange works for ranges across multiple rows" {
     try std.testing.expectEqualStrings("one", buf.line(0));
     try std.testing.expectEqualStrings("two", buf.line(1));
     try std.testing.expectEqualStrings("three", buf.line(2));
+}
+
+test "sliceRange works for ranges across multiple lines with some lines empty" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "one\n\n");
+    buf.modified = false;
+
+    const Range = struct {
+        start: Pos,
+        end: Pos,
+    };
+    const expected_slices = [_][]const u8{ "one\n\n", "\n", "" };
+    const ranges = [_]Range{
+        .{ .start = .{}, .end = .{ .row = 2 } },
+        .{ .start = .{ .row = 1 }, .end = .{ .row = 2 } },
+        .{ .start = .{ .row = 2 }, .end = .{ .row = 2 } },
+    };
+    for (expected_slices, ranges) |expected, range| {
+        const slice = try buf.sliceRange(range.start, range.end, alloc);
+        defer alloc.free(slice);
+        try std.testing.expectEqualStrings(expected, slice);
+    }
+
+    try std.testing.expect(!buf.modified);
+    try std.testing.expectEqualStrings("one", buf.line(0));
+    try std.testing.expectEqualStrings("", buf.line(1));
+    try std.testing.expectEqualStrings("", buf.line(2));
 }
 
 /// Copy the inclusive range [start, end] into a newly allocated string.
