@@ -490,8 +490,14 @@ pub fn sliceRange(self: *const Buffer, start: Pos, end: Pos, alloc: std.mem.Allo
     var row = start.row;
     while (row <= end.row) : (row += 1) {
         const l = self.line(row);
-        try out.appendSlice(alloc, l);
-        if (row < end.row or end.col >= l.len) {
+        if (row == start.row) {
+            try out.appendSlice(alloc, l[start.col..]);
+        } else if (row == end.row) {
+            try out.appendSlice(alloc, l[0..end.col]);
+        } else {
+            try out.appendSlice(alloc, l);
+        }
+        if (row < end.row or end.col > l.len) {
             try out.append(alloc, '\n');
         }
     }
@@ -545,11 +551,11 @@ test "sliceRange works for ranges across multiple rows" {
     const expected_slices = [_][]const u8{ "ne\ntwo\nth", "\n", "one\ntwo\nthree" };
     const ranges = [_]Range{
         .{ .start = .{ .col = 1 }, .end = .{ .row = 2, .col = 2 } },
-        .{ .start = .{ .col = 0 }, .end = .{ .row = 1 } },
+        .{ .start = .{ .col = 3 }, .end = .{ .row = 1 } },
         .{ .start = .{}, .end = .{ .row = 2, .col = 5 } },
     };
     for (expected_slices, ranges) |expected, range| {
-        const slice = try buf.sliceRange(.{ .col = range.start }, .{ .col = range.end }, alloc);
+        const slice = try buf.sliceRange(range.start, range.end, alloc);
         defer alloc.free(slice);
         try std.testing.expectEqualStrings(expected, slice);
     }
