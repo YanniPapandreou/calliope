@@ -380,6 +380,19 @@ pub fn replaceRange(self: *Buffer, start: Pos, end: Pos, text: []const u8) !Pos 
 
     if (start.eql(end) and text.len == 0) return start;
 
+    // optimization for single line edits
+    if (start.row == end.row and std.mem.indexOfScalar(u8, text, '\n') == null) {
+        const orig_line = self.line(start.row);
+        var temp_line: Line = .empty;
+        defer temp_line.deinit(self.alloc);
+        try temp_line.appendSlice(self.alloc, orig_line[0..start.col]);
+        try temp_line.appendSlice(self.alloc, text);
+        try temp_line.appendSlice(self.alloc, orig_line[end.col..]);
+        std.mem.swap(Line, &self.lines.items[start.row], &temp_line);
+        self.modified = true;
+        return .{ .row = start.row, .col = start.col + text.len };
+    }
+
     const last_row = self.lineCount() - 1;
     const eof_pos: Pos = .{ .col = self.line(last_row).len, .row = last_row };
 
@@ -582,6 +595,35 @@ test "replaceRange preserves buffer state at every allocation failure" {
             try std.testing.expectEqualStrings("hello", buf.line(0));
             try std.testing.expect(!buf.modified);
             if (err != error.OutOfMemory) return err;
+        }
+    }
+}
+
+test "replaceRange single-line edits preserve buffer state at every allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{},
+        );
+        var buf = try Buffer.init(failing_alloc_state.allocator());
+        defer buf.deinit();
+
+        _ = try buf.insertText(.{}, "hello");
+        buf.modified = false;
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (buf.replaceRange(.{ .col = 1 }, .{ .col = 4 }, "XY")) |pos| {
+            try std.testing.expectEqual(1, buf.lineCount());
+            try std.testing.expectEqualStrings("hXYo", buf.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = 3 }, pos);
+            try std.testing.expect(buf.modified);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(1, buf.lineCount());
+            try std.testing.expectEqualStrings("hello", buf.line(0));
+            try std.testing.expect(!buf.modified);
         }
     }
 }

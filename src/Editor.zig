@@ -1804,10 +1804,37 @@ test "shrinking to line bounds behaves correctly when partially selected only tw
 // Text changes and selection remapping
 // ---------------------------------------------------------------------------
 
+/// Replace the half-open range [start, end) and return the inserted endpoint.
+/// Leaves selection, mode, and goal_col unchanged for the caller to update.
+/// On failure, leaves the buffer unchanged.
+fn applyEdit(self: *Editor, start: Pos, end: Pos, text: []const u8) !Pos {
+    const pos = try self.buffer.replaceRange(start, end, text);
+    return pos;
+}
+
+test "applyEdit can replace text but leaves editor selection, mode and goal_col alone" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    const sel: Selection = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 0 } };
+    const mode: Mode = .select;
+    const goal_col = 1;
+    editor.sel = sel;
+    editor.mode = mode;
+    editor.goal_col = goal_col;
+
+    const pos = try editor.applyEdit(.{ .col = 1 }, .{ .col = 4 }, "XY");
+    try std.testing.expectEqual(1, editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("hXYo", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, pos);
+    try std.testing.expectEqualDeep(sel, editor.sel);
+    try std.testing.expectEqual(mode, editor.mode);
+    try std.testing.expectEqual(goal_col, editor.goal_col);
+}
+
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
-    const end = try self.buffer.insertText(start, text);
+    const end = try self.applyEdit(start, start, text);
     self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
     self.sel.head = end;
     self.goal_col = end.col;
