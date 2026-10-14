@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 13 October 2026.
+Updated: 14 October 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 13 October 2026 after checking the current `insertTypedText` source.
+- Latest `zig build test`: passed on 14 October 2026 after checking the current `insertTypedText` source.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At handover inspection, `src/Editor.zig` had local modifications and `test_input.txt` was untracked. Earlier buffer work is present in the current source despite not appearing as a working-tree diff. Do not reset or overwrite user changes, or assume all session work is uncommitted.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -39,32 +39,40 @@ Tests cover validation across rows; exact slices, empty lines and trailing newli
 - Direct tests protect reversed-selection insertion, multiline insertion, collapsed selection, unchanged state on allocation failure, and `applyEdit` leaving selection/mode/goal untouched. Existing keypress integration tests are retained.
 - `goal_col` remembers the desired byte column during vertical movement across short lines. Typing establishes a new goal at the resulting cursor column.
 
-## Immediate next task: atomic pairing
+## Completed on 14 October: atomic pairing
 
-The user is restructuring `insertTypedText`. Current source:
+`insertTypedText` now:
 
 1. Calls `autoPairClosing(text)` before mutation, inspecting original neighbors.
-2. If no closer, calls `insertBytes(text)` and returns.
-3. Otherwise calls `insertBytes(text)` for the opener.
-4. Saves cursor and whether the selection is collapsed after opener insertion.
-5. Inserts closer with another `insertBytes` call.
-6. Restores cursor between pair, restores anchor for a collapsed selection, and updates goal.
+2. If no closer, calls `insertBytes(text)` and returns; multi-byte unpaired text still follows this path.
+3. For a closer, constructs `[2]u8{ text[0], byte }`. This is safe because `autoPairClosing` returns null unless `text.len == 1`.
+4. Captures original head as `start`, original collapsed state, and desired cursor `(start.row, start.col + 1)`.
+5. Calls `applyEdit(start, start, &to_insert)` once, inserting both bytes atomically.
+6. Remaps the original anchor through the complete insertion with `posAfterInsertion`, sets head to desired cursor, sets anchor there too if originally collapsed, and updates `goal_col`.
 
-An intermediate change accidentally omitted step 3, causing five pairing tests to fail. The opener call is now restored and the suite passes. Do not present that fix as still outstanding.
+No selection update occurs before successful mutation. Existing pairing and integration tests pass.
 
-Pairing still uses two committed edits and is not atomic as a command. Next guidance should help build opener+closer bytes before mutation, insert them in one `applyEdit`, and reproduce the current selection/cursor policy. Inspect `autoPairClosing` before choosing how to construct the payload: pairable input constraints should determine whether a stack array is sufficient. Preserve multi-byte text handling for unpaired input.
+New tests immediately after `insertTypedText`:
 
-Selection reasoning for the paired branch:
+- `insertTypedText preserves a reversed selection when inserting an auto-pair`: starts with `" abc"`, insert mode, anchor `(0,3)` and head `(0,0)`, clean state. Inserting `"("` yields `"() abc"`, anchor `(0,5)`, head `(0,1)`, goal 1, unchanged mode, dirty state true.
+- `insertTypedText preserves editor state at every auto-pair allocation failure`: fresh failing allocator and explicit Editor setup per offset, same text/selection, goal 0. `if (editor.insertTypedText("(")) |_|` discards the successful void payload. Each OOM preserves text, selection, mode, goal, and clean state; successful attempt verifies the resulting pair state and ends the loop. Unexpected errors propagate.
 
-- Capture original insertion position, original anchor, and whether original anchor equals head before mutation.
-- Map the original anchor through the complete pair insertion using existing insertion affinity.
-- Set head to immediately after the opener, not after the closer.
-- For an originally collapsed selection, set anchor to that same cursor position.
-- Set `goal_col` to cursor column, and retain mode.
-- Publish selection changes only after the one edit succeeds.
-- Keep neighbor decisions before any edit; do not recalculate pairing from modified text.
+Historical missing-opener regression was fixed before this stage; neither that fix nor combining the pair remains outstanding.
 
-Use existing pairing/integration tests first, then add allocation-failure coverage showing that opener, closer, selection, mode, goal, and dirty state remain unchanged on failure. Full pair insertion must be one edit before migrating backspace.
+## Immediate next task: migrate backspace
+
+This task has been described to the user, but current source still calls `buffer.deleteRange` in `backspace`; no backspace migration has been made yet.
+
+Give hints for this small change:
+
+- `prev` is the deletion start.
+- `backspaceEnd(prev, head)` currently returns an inclusive endpoint: `prev` for ordinary deletion, `head` for an empty matching pair.
+- `after_deleted = buffer.posForwardOrEnd(end)` already converts it to an exclusive endpoint before mutation.
+- Replace only the direct deletion call with `applyEdit(prev, after_deleted, "")`; discard its returned `Pos` with `_ = try ...`.
+- Keep `backspaceEnd` unchanged initially, plus the beginning-of-buffer early return and existing anchor/head/goal updates after success.
+- Run existing tests, then add a direct pair-backspace allocation-failure loop to check text and complete editor-state preservation.
+
+Ordinary backspace uses `[prev, head)`; empty matching pairs use `[prev, forward(head))`. Compute boundaries against original storage. Once this migration and tests pass, reassess whether to change the helper to return a half-open endpoint directly, without conflating that cleanup with the first migration.
 
 ## Performance decision
 
@@ -75,7 +83,7 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 ## Remaining roadmap and cautions
 
 - Complete a documented whole-repository mutation inventory; the initial search is not final acceptance.
-- Atomic pairing, then backspace including empty pairs and half-open conversion.
+- Atomic pairing is complete. Next is backspace including empty pairs and half-open conversion.
 - Delete/yank/change-selection, paste with counts, register replacement, open above/below, and fallible replace-key handling.
 - Preserve inclusive directional UI selections; edits alone use half-open ranges. EOF is valid, and an empty edit must not mark dirty.
 - Add richer edit results/position mapping as needed; the current `!Pos` wrapper is intentionally an initial stage.
@@ -84,6 +92,12 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 - Do not add history until all user mutations cross the edit boundary and bypasses are audited.
 - Borrowed slices point into storage; do not access them after successful replacement frees that storage. The alias test passes because replacement bytes are copied before publication.
 
+## Continuing on another computer
+
+Carry the current source changes and both Markdown files to the other computer through the user's normal Git workflow. This session did not commit or push changes. The handover is documentation, not a substitute for the actual source changes. Use relative repository paths on the new machine; the workspace path above is specific to this computer.
+
+Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at a compatible revision (see `build.zig.zon`). Do not assume local caches or generated files transfer. Run `zig build test` on arrival before continuing; inspect the current `backspace` implementation in case additional work has happened since this snapshot.
+
 ## Suggested opening after handover
 
-Confirm that pairing tests now pass with the restored opener insertion. Explain that the next change combines two edits into one, then give a small task for constructing the paired payload before tackling cursor/anchor updates. Continue with hints and reviews, not a full replacement implementation.
+Atomic pairing and its failure test are complete and the suite passed on 14 October 2026. The next task is migrating `backspace` through `applyEdit` using the already computed `after_deleted` boundary. Offer that small change with hints, review it, then guide the pair-deletion failure test. Continue with one task at a time and no full implementation unless requested.

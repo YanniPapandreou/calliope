@@ -627,17 +627,83 @@ fn insertTypedText(self: *Editor, text: []const u8) !void {
         return;
     }
 
-    try self.insertBytes(text);
     if (closing) |byte| {
-        const cursor = self.sel.head;
-        const collapsed = Pos.eql(self.sel.anchor, cursor);
-        try self.insertBytes(&.{byte});
-        // Keep typing between the pair and preserve any original selection.
-        self.sel.head = cursor;
+        const to_insert = [2]u8{ text[0], byte };
+        const start = self.sel.head;
+        const collapsed = Pos.eql(self.sel.anchor, self.sel.head);
+        const desired_cursor = Pos{ .row = start.row, .col = start.col + 1 };
+        const endpoint = try self.applyEdit(start, start, &to_insert);
+        self.sel.anchor = posAfterInsertion(self.sel.anchor, start, endpoint);
+        self.sel.head = desired_cursor;
         if (collapsed) {
-            self.sel.anchor = cursor;
+            self.sel.anchor = desired_cursor;
         }
-        self.goal_col = cursor.col;
+        self.goal_col = desired_cursor.col;
+    }
+}
+
+test "insertTypedText preserves a reversed selection when inserting an auto-pair" {
+    var editor = try initTestEditor(" abc");
+    defer editor.deinit();
+
+    editor.mode = .insert;
+    editor.sel = .{ .anchor = .{ .col = 3 }, .head = .{} };
+    editor.buffer.modified = false;
+
+    try editor.insertTypedText("(");
+
+    try std.testing.expectEqual(1, editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("() abc", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 5 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+    try std.testing.expectEqual(1, editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+}
+
+test "insertTypedText preserves editor state at every auto-pair allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, " abc");
+        const mode: Mode = .insert;
+        const sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{} };
+        const goal_col: usize = 0;
+        editor.mode = mode;
+        editor.sel = sel;
+        editor.goal_col = goal_col;
+        editor.buffer.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.insertTypedText("(")) |_| {
+            // Success: check the resulting state, then break
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("() abc", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = 5 }, editor.sel.anchor);
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+            try std.testing.expectEqual(1, editor.goal_col);
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expect(editor.buffer.modified);
+            break;
+        } else |err| {
+            // Failures: err is the returned error
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings(" abc", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(sel, editor.sel);
+            try std.testing.expectEqualDeep(mode, editor.mode);
+            try std.testing.expectEqual(goal_col, editor.goal_col);
+            try std.testing.expect(!editor.buffer.modified);
+            if (err != error.OutOfMemory) return err;
+        }
     }
 }
 
@@ -1857,7 +1923,7 @@ test "insertBytes preserves editor state when editing fails" {
     const mode: Mode = .insert;
     const sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
     const goal_col: usize = 1;
-    editor.mode = .insert;
+    editor.mode = mode;
     editor.sel = sel;
     editor.goal_col = goal_col;
     editor.buffer.modified = false;
