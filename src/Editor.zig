@@ -612,10 +612,56 @@ fn backspace(self: *Editor) !void {
     const prev = self.buffer.posBackward(head) orelse return;
     const end = self.backspaceEnd(prev, head);
     const after_deleted = self.buffer.posForwardOrEnd(end);
-    try self.buffer.deleteRange(prev, end);
+    _ = try self.applyEdit(prev, after_deleted, "");
     self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, after_deleted);
     self.sel.head = prev;
     self.goal_col = prev.col;
+}
+
+test "backspace preserves editor state at every allocation failure when deleting empty pair" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "a()b");
+        const mode: Mode = .insert;
+        const sel: Selection = .{ .anchor = .{ .col = 2 }, .head = .{ .col = 2 } };
+        const goal_col: usize = 2;
+        editor.mode = mode;
+        editor.sel = sel;
+        editor.goal_col = goal_col;
+        editor.buffer.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.backspace()) |_| {
+            // Success: check the resulting state, then break
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("ab", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.anchor);
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+            try std.testing.expectEqual(1, editor.goal_col);
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expect(editor.buffer.modified);
+            break;
+        } else |err| {
+            // Failures: err is the returned error
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("a()b", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(sel, editor.sel);
+            try std.testing.expectEqualDeep(mode, editor.mode);
+            try std.testing.expectEqual(goal_col, editor.goal_col);
+            try std.testing.expect(!editor.buffer.modified);
+            if (err != error.OutOfMemory) return err;
+        }
+    }
 }
 
 /// Insert typed text, adding a matching closer when allowed by the surrounding text.
