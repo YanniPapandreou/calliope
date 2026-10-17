@@ -648,7 +648,7 @@ test "backspace preserves editor state at every allocation failure when deleting
             try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.anchor);
             try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
             try std.testing.expectEqual(1, editor.goal_col);
-            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expectEqual(mode, editor.mode);
             try std.testing.expect(editor.buffer.modified);
             break;
         } else |err| {
@@ -737,7 +737,7 @@ test "insertTypedText preserves editor state at every auto-pair allocation failu
             try std.testing.expectEqualDeep(Pos{ .col = 5 }, editor.sel.anchor);
             try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
             try std.testing.expectEqual(1, editor.goal_col);
-            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expectEqual(mode, editor.mode);
             try std.testing.expect(editor.buffer.modified);
             break;
         } else |err| {
@@ -2046,10 +2046,70 @@ test "typing with a collapsed insert selection keeps it collapsed" {
 
 /// Delete the inclusive selection, optionally yanking it first, then collapse it.
 fn deleteSelection(self: *Editor, yank_first: bool) !void {
-    if (yank_first) try self.yankQuiet();
     const start = self.sel.min();
-    try self.buffer.deleteRange(start, self.sel.max());
+    const end = self.buffer.posForwardOrEnd(self.sel.max());
+    var temp_register: std.ArrayList(u8) = .empty;
+    defer temp_register.deinit(self.alloc);
+    if (yank_first) {
+        const text = try self.buffer.copyRange(start, self.sel.max(), self.alloc);
+        defer self.alloc.free(text);
+        try temp_register.appendSlice(self.alloc, text);
+    }
+    _ = try self.applyEdit(start, end, "");
+    if (yank_first) {
+        std.mem.swap(std.ArrayList(u8), &self.register, &temp_register);
+    }
     self.moveTo(start, false);
+}
+
+test "deleteSelection preserves editor and register state at every allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "hello");
+        const mode: Mode = .select;
+        const sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+        const goal_col: usize = 1;
+        const original_register_value = "This is a really long original register value!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!";
+        try editor.register.appendSlice(alloc, original_register_value);
+        editor.mode = mode;
+        editor.sel = sel;
+        editor.goal_col = goal_col;
+        editor.buffer.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.deleteSelection(true)) |_| {
+            // Success: check the resulting state, then break
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("ho", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.anchor);
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
+            try std.testing.expectEqual(1, editor.goal_col);
+            try std.testing.expectEqual(mode, editor.mode);
+            try std.testing.expectEqualStrings("ell", editor.register.items);
+            try std.testing.expect(editor.buffer.modified);
+            break;
+        } else |err| {
+            // Failures: err is the returned error
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(sel, editor.sel);
+            try std.testing.expectEqualDeep(mode, editor.mode);
+            try std.testing.expectEqual(goal_col, editor.goal_col);
+            try std.testing.expectEqualStrings(original_register_value, editor.register.items);
+            try std.testing.expect(!editor.buffer.modified);
+            if (err != error.OutOfMemory) return err;
+        }
+    }
 }
 
 /// Map a pre-insertion position through text inserted at `start`, where `end`
