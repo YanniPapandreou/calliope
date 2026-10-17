@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 14 October 2026
+## Implementation progress — 17 October 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 14 October 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 17 October 2026.
 
 Implemented:
 
@@ -23,11 +23,15 @@ Implemented:
 - `insertTypedText` now inserts auto-pairs atomically. It inspects original neighbors, handles unpaired text through `insertBytes`, and constructs a stack `[2]u8` for a pair (the resolver only pairs single-byte input). One `applyEdit(start, start, &to_insert)` inserts both bytes. The original anchor is remapped through the full insertion; head is placed after the opener; originally collapsed selections remain collapsed between the pair. Selection and goal updates happen only after success.
 - Direct pairing tests cover reversed-selection anchor/head/goal/mode/dirty behavior and an allocation-failure loop verifying the original text and complete editor state remain unchanged for the tested pairing case. Existing pair, quote, neighbor-policy, and integration tests pass.
 
-In progress:
+- `backspace` now calls `applyEdit(prev, after_deleted, "")`. `backspaceEnd` deliberately retains its inclusive contract; conversion happens before mutation. Anchor/head/goal updates follow success. Its failure-offset test deletes the pair from `"a()b"`, preserving surrounding text so staging actually allocates; it checks editor state on failure and `"ab"` on success.
+- `deleteSelection` now converts the inclusive selection to a half-open range and uses `applyEdit`. Optional yank bytes are prepared with existing `copyRange` behavior in a temporary `ArrayList` before deletion. After success, the entire register list is swapped, then selection collapses. This preserves register/text/editor state on failure without fallible rollback. The failure-offset test uses a reversed selection in `"hello"` and a long original register value, exercising different register capacities.
+- `changeSelection` extracts `deleteSelection(true)` followed by `enterInsert`; both normal/select `c` bindings call it. Mode changes only after successful deletion. Extraction was reviewed and the suite passes; no dedicated change-command failure test has been added.
 
-- Next: migrate `backspace` from inclusive `buffer.deleteRange(prev, end)` to `applyEdit(prev, after_deleted, "")`, discarding the returned endpoint. Keep the existing pre-edit `posForwardOrEnd(end)` conversion, anchor mapping, cursor/goal updates, and `backspaceEnd` helper initially. Add command-level allocation-failure coverage for pair deletion afterward.
+Next migration:
 
-Remaining: a complete documented production-mutation audit; backspace/deletion/paste/register replacement/line opening/replace-key migration; richer edit results; command dispatch and configurable bindings; history, transactions, and saved-revision tracking; loading error safety and broader failure tests.
+- Migrate paste through `applyEdit` in normal/select modes, including counts. Counted paste must be one atomic operation, preserving existing ordering, selection/mode behavior, and register contents. Guard count/size overflow. This migration has not started.
+
+Remaining: a complete documented production-mutation audit; paste/register replacement/line opening/replace-key migration; richer edit results; command dispatch and configurable bindings; history, transactions, and saved-revision tracking; loading error safety and broader failure tests.
 
 Performance: full-document staging caused noticeable typing latency when editing `src/Editor.zig`. The single-line fast path avoids rebuilding unrelated lines, but still allocates/copies the edited line. Multiline edits retain the full-document fallback and its temporary memory cost. No benchmark or post-optimization latency measurement has been recorded.
 
@@ -134,8 +138,8 @@ Capture these behaviors in tests before replacing helpers. Avoid a generic “ev
 - [x] Add range validation, exact slicing, and staged atomic buffer replacement with newline/EOF contract tests and representative allocation-failure loops. Keep existing buffer methods during transition. The illustrative delete-then-insert adapter was not used in production.
 - [x] Introduce `applyEdit` without history first. Migrate `insertBytes`; Enter and Tab already feed it through `insertKey`. Current return type is `!Pos`; richer results remain planned.
 - [x] Migrate `insertTypedText` to one atomic pair insertion; test reversed selection and representative pairing allocation failures.
-- [ ] Migrate `backspace` through half-open `applyEdit` ranges, initially retaining inclusive `backspaceEnd` and converting its result before mutation. Add failure coverage; consider simplifying the helper contract afterward.
-- [ ] Migrate `deleteSelection`, preserving optional yank and selection collapse; extract change-selection behavior (`c`) into a command rather than leaving its mode transition in key handlers.
+- [x] Migrate `backspace` through half-open `applyEdit` ranges and test representative pair-deletion allocation failures. Retain inclusive `backspaceEnd` and convert its result before mutation.
+- [x] Migrate `deleteSelection`, preserving optional yank and selection collapse with staged register publication and allocation-failure coverage; extract change-selection behavior (`c`) into `changeSelection` and route both bindings through it.
 - [ ] Migrate both branches of `paste`, including counts. Make a counted paste one transaction; guard count/size overflow.
 - [ ] Migrate `replaceSelectionWithRegister` to one replacement, with directional selection preserved.
 - [ ] Migrate `openBelow`/`openAbove` from `splitLine` to newline insertion at line end/start, preserving counts and the different final cursor positions.
@@ -209,4 +213,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 14 October 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 17 October 2026. This does not mean the remaining acceptance criteria are complete.

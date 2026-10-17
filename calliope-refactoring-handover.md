@@ -1,10 +1,10 @@
 # Calliope iterative refactoring handover
 
-Updated: 14 October 2026.
+Updated: 17 October 2026.
 
 ## Working agreement
 
-The user is writing the code and wants step-by-step guidance. Give one small concrete task at a time, explain its purpose, and review their changes before proceeding. Use hints rather than complete code; provide a signature or full test only when requested. Do not make source changes on their behalf unless explicitly asked. This documentation update was explicitly requested.
+The user is writing the code and wants step-by-step guidance. Give one small concrete task at a time, explain its purpose, and review their changes before proceeding. Latest preference (17 October): explain the next migration briefly with fewer hints; the user will ask for more detail when needed. Do not proactively provide implementation recipes. Provide a signature or full test only when requested. Do not make source changes on their behalf unless explicitly asked. This documentation update was explicitly requested.
 
 When the user says a step is done, inspect the local source and run `zig build test`. Report actual results, then give the next manageable task. Explain Zig ownership/types in plain language; the user has Rust intuition. They have asked about byte columns, `goal_col`, slices versus pointers, error-union `if`, and `defer` versus `errdefer`.
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 14 October 2026 after checking the current `insertTypedText` source.
+- Latest `zig build test`: passed on 17 October 2026 after reviewing `changeSelection` and both `c` bindings.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At handover inspection, `src/Editor.zig` had local modifications and `test_input.txt` was untracked. Earlier buffer work is present in the current source despite not appearing as a working-tree diff. Do not reset or overwrite user changes, or assume all session work is uncommitted.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -59,20 +59,22 @@ New tests immediately after `insertTypedText`:
 
 Historical missing-opener regression was fixed before this stage; neither that fix nor combining the pair remains outstanding.
 
-## Immediate next task: migrate backspace
+## Completed on 17 October: backspace, deletion, change command
 
-This task has been described to the user, but current source still calls `buffer.deleteRange` in `backspace`; no backspace migration has been made yet.
+- `backspace` uses `_ = try self.applyEdit(prev, after_deleted, "")`. The inclusive `backspaceEnd` helper is unchanged; `posForwardOrEnd(end)` converts before mutation. Existing anchor mapping, head/goal updates, and beginning-of-buffer no-op remain.
+- Pair-backspace failure test now starts with `"a()b"`, collapsed at column 2, goal 2, clean insert-mode buffer. On success it checks `"ab"`, collapsed selection/goal at 1, unchanged mode, and dirty state. On OOM it checks all original state. An earlier `"()"` input caused no allocations during deletion and therefore never exercised failures; that test weakness has been corrected.
+- `deleteSelection` calculates `start = sel.min()` and exclusive `end = posForwardOrEnd(sel.max())`. It creates an empty temporary register list with deferred cleanup. When `yank_first`, `copyRange` allocates the inclusive yank bytes, an inner defer frees that slice, and the bytes are appended to the temporary list before the edit. After successful `applyEdit`, it swaps the entire `std.ArrayList(u8)` with `self.register` and calls `moveTo(start, false)`.
+- Swap pointer/length/capacity together: do not swap only `.items`. The latter was an intermediate mistake and is fixed. Likewise, an earlier unconditional free of an undefined slice on `yank_first == false` was fixed by scoped slice cleanup and the temporary list.
+- `deleteSelection preserves editor and register state at every allocation failure` tests `"hello"` with reversed inclusive selection anchor 3/head 1, select mode, goal 1, clean buffer, and a roughly 100-byte original register constant. On success it checks `"ho"`, register `"ell"`, collapsed column 1, same mode, goal 1, dirty state. OOM preserves all original state including the long register value. Fresh allocator/editor per offset; unexpected errors propagate.
+- `changeSelection` now calls `try deleteSelection(true)` then `enterInsert()`. Normal and select `c` bindings both call this method. Behavior matches the extracted code and mode changes only after success. No dedicated new change-command test was added; suite passes.
 
-Give hints for this small change:
+## Immediate next task: paste
 
-- `prev` is the deletion start.
-- `backspaceEnd(prev, head)` currently returns an inclusive endpoint: `prev` for ordinary deletion, `head` for an empty matching pair.
-- `after_deleted = buffer.posForwardOrEnd(end)` already converts it to an exclusive endpoint before mutation.
-- Replace only the direct deletion call with `applyEdit(prev, after_deleted, "")`; discard its returned `Pos` with `_ = try ...`.
-- Keep `backspaceEnd` unchanged initially, plus the beginning-of-buffer early return and existing anchor/head/goal updates after success.
-- Run existing tests, then add a direct pair-backspace allocation-failure loop to check text and complete editor-state preservation.
+The user is pausing here. On resume, inspect current source, run the tests, and briefly describe the paste migration without detailed hints unless asked.
 
-Ordinary backspace uses `[prev, head)`; empty matching pairs use `[prev, forward(head))`. Compute boundaries against original storage. Once this migration and tests pass, reassess whether to change the helper to return a half-open endpoint directly, without conflating that cleanup with the first migration.
+Migrate both normal/select branches of `paste` through `applyEdit`, including counts. A counted paste must be one atomic operation with overflow checks and all preparation before publication. Preserve repeated-insertion order, inserted-text selection in normal mode, original-text selection remapping in select mode, existing mode transitions, and unchanged register contents. The paste migration has been proposed but not started.
+
+Existing paste/count/directional selection integration tests should remain. Add focused command/failure coverage appropriate to the implementation. `replaceSelectionWithRegister` still uses a composite operation and is a later migration, even though its deletion component now crosses `applyEdit`.
 
 ## Performance decision
 
@@ -83,7 +85,7 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 ## Remaining roadmap and cautions
 
 - Complete a documented whole-repository mutation inventory; the initial search is not final acceptance.
-- Atomic pairing is complete. Next is backspace including empty pairs and half-open conversion.
+- Atomic pairing, backspace, deleteSelection, and changeSelection extraction are complete. Next is counted paste in both modes.
 - Delete/yank/change-selection, paste with counts, register replacement, open above/below, and fallible replace-key handling.
 - Preserve inclusive directional UI selections; edits alone use half-open ranges. EOF is valid, and an empty edit must not mark dirty.
 - Add richer edit results/position mapping as needed; the current `!Pos` wrapper is intentionally an initial stage.
@@ -96,8 +98,8 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 
 Carry the current source changes and both Markdown files to the other computer through the user's normal Git workflow. This session did not commit or push changes. The handover is documentation, not a substitute for the actual source changes. Use relative repository paths on the new machine; the workspace path above is specific to this computer.
 
-Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at a compatible revision (see `build.zig.zon`). Do not assume local caches or generated files transfer. Run `zig build test` on arrival before continuing; inspect the current `backspace` implementation in case additional work has happened since this snapshot.
+Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at a compatible revision (see `build.zig.zon`). Do not assume local caches or generated files transfer. Run `zig build test` on arrival before continuing; inspect current source in case additional work has happened since this snapshot.
 
 ## Suggested opening after handover
 
-Atomic pairing and its failure test are complete and the suite passed on 14 October 2026. The next task is migrating `backspace` through `applyEdit` using the already computed `after_deleted` boundary. Offer that small change with hints, review it, then guide the pair-deletion failure test. Continue with one task at a time and no full implementation unless requested.
+The user paused after completing change-command extraction. Latest reviewed tests passed on 17 October 2026. Next is paste through `applyEdit`, with counted paste atomic and current selection/mode/register behavior preserved. Give the migration goal briefly and let the user attempt it; offer more hints only if requested.
