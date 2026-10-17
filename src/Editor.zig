@@ -291,8 +291,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     else if (key.matches('d', .{})) {
         try self.deleteSelection(true);
     } else if (key.matches('c', .{})) {
-        try self.deleteSelection(true);
-        self.enterInsert();
+        try self.changeSelection();
     } else if (key.matches('y', .{})) {
         try self.yank();
     } else if (key.matches('p', .{})) {
@@ -420,8 +419,7 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         try self.deleteSelection(true);
         self.enterNormal();
     } else if (key.matches('c', .{})) {
-        try self.deleteSelection(true);
-        self.enterInsert();
+        try self.changeSelection();
     } else if (key.matches('y', .{})) {
         try self.yank();
         self.mode = .normal;
@@ -2134,6 +2132,11 @@ fn posAfterDeletion(pos: Pos, start: Pos, end: Pos) Pos {
         .row = pos.row - (end.row - start.row),
         .col = if (pos.row == end.row) start.col + pos.col - end.col else pos.col,
     };
+}
+
+fn changeSelection(self: *Editor) !void {
+    try self.deleteSelection(true);
+    self.enterInsert();
 }
 
 // ---------------------------------------------------------------------------
