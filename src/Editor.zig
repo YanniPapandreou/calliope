@@ -2173,24 +2173,101 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
         .before => self.sel.min(),
         .after => self.buffer.posForwardOrEnd(self.sel.max()),
     };
+    const total_len = try std.math.mul(usize, self.register.items.len, count);
+    var to_insert: std.ArrayList(u8) = try .initCapacity(self.alloc, total_len);
+    defer to_insert.deinit(self.alloc);
+    for (0..count) |_| {
+        to_insert.appendSliceAssumeCapacity(self.register.items);
+    }
+    const end = try self.applyEdit(target, target, to_insert.items);
     if (self.mode == .select) {
-        for (0..count) |_| {
-            const end = try self.buffer.insertText(target, self.register.items);
-            self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
-            self.sel.head = posAfterInsertion(self.sel.head, target, end);
-            self.goal_col = self.sel.head.col;
-        }
+        self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
+        self.sel.head = posAfterInsertion(self.sel.head, target, end);
     } else if (self.mode == .normal) {
         self.sel.anchor = target;
-        var insert_at = target;
-        for (0..count) |_| {
-            insert_at = try self.buffer.insertText(insert_at, self.register.items);
-        }
-        self.sel.head = self.posLeftOnce(insert_at);
-        self.goal_col = self.sel.head.col;
+        self.sel.head = self.posLeftOnce(end);
     } else {
         unreachable;
     }
+    self.goal_col = self.sel.head.col;
+}
+
+test "counted paste preserves editor and register state at every allocation failure" {
+    for ([_]Mode{ .normal, .select }) |mode| {
+        for ([_]Where{ .before, .after }) |where| {
+            var offset: usize = 0;
+            while (true) : (offset += 1) {
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+                const alloc = failing.allocator();
+                var editor: Editor = .{
+                    .alloc = alloc,
+                    .io = undefined,
+                    .buffer = try .init(alloc),
+                };
+                defer editor.deinit();
+                _ = try editor.buffer.insertText(.{}, "hello");
+                try editor.register.appendSlice(alloc, "X\nY");
+                const original_sel: Selection = .{
+                    .anchor = .{ .col = 3 },
+                    .head = .{ .col = 1 },
+                };
+                editor.sel = original_sel;
+                editor.mode = mode;
+                editor.goal_col = 1;
+                editor.buffer.modified = false;
+                failing.fail_index = failing.alloc_index + offset;
+
+                if (editor.paste(where, 2)) |_| {
+                    try std.testing.expectEqual(@as(usize, 3), editor.buffer.lineCount());
+                    try std.testing.expectEqualStrings(if (where == .before) "hX" else "hellX", editor.buffer.line(0));
+                    try std.testing.expectEqualStrings("YX", editor.buffer.line(1));
+                    try std.testing.expectEqualStrings(if (where == .before) "Yello" else "Yo", editor.buffer.line(2));
+                    const expected_sel: Selection = if (mode == .normal) .{
+                        .anchor = .{ .col = if (where == .before) 1 else 4 },
+                        .head = .{ .row = 2, .col = 0 },
+                    } else if (where == .before) .{
+                        .anchor = .{ .row = 2, .col = 3 },
+                        .head = .{ .row = 2, .col = 1 },
+                    } else original_sel;
+                    try std.testing.expectEqualDeep(expected_sel, editor.sel);
+                    try std.testing.expectEqual(expected_sel.head.col, editor.goal_col);
+                    try std.testing.expectEqual(mode, editor.mode);
+                    try std.testing.expectEqualStrings("X\nY", editor.register.items);
+                    try std.testing.expect(editor.buffer.modified);
+                    break;
+                } else |err| {
+                    if (err != error.OutOfMemory) return err;
+                    try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+                    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+                    try std.testing.expectEqualDeep(original_sel, editor.sel);
+                    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+                    try std.testing.expectEqual(mode, editor.mode);
+                    try std.testing.expectEqualStrings("X\nY", editor.register.items);
+                    try std.testing.expect(!editor.buffer.modified);
+                }
+            }
+        }
+    }
+}
+
+test "paste rejects count overflow without changing editor state" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    try editor.register.appendSlice(editor.alloc, "XY");
+    const original_sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    editor.sel = original_sel;
+    editor.mode = .select;
+    editor.goal_col = 1;
+    editor.buffer.modified = false;
+
+    try std.testing.expectError(error.Overflow, editor.paste(.before, std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(original_sel, editor.sel);
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expectEqual(Mode.select, editor.mode);
+    try std.testing.expectEqualStrings("XY", editor.register.items);
+    try std.testing.expect(!editor.buffer.modified);
 }
 
 /// Replace the selection with the register and select the replacement in its original direction.
