@@ -223,7 +223,7 @@ pub fn handleKey(self: *Editor, key: vaxis.Key) !void {
         .goto_extend => try self.gotoKey(key, true),
         .command => try self.commandKey(key, false),
         .command_extend => try self.commandKey(key, true),
-        .replace => self.replaceKey(key),
+        .replace => try self.replaceKey(key),
     }
 }
 
@@ -1073,18 +1073,143 @@ fn enterInsert(self: *Editor) void {
 // ---------------------------------------------------------------------------
 
 /// Handle replace-mode keys; next key pressed is used to replace all text in selection.
-fn replaceKey(self: *Editor, key: vaxis.Key) void {
+fn replaceKey(self: *Editor, key: vaxis.Key) !void {
     if (key.matches(vaxis.Key.escape, .{})) {
         self.mode = .normal;
     } else {
-        const text: u8 = @intCast(key.codepoint);
-        var cur = self.sel.min();
-        const hi = self.sel.max();
-        while (Pos.lessThan(cur, hi)) : (cur = self.posRightOnce(cur)) {
-            self.buffer.replaceText(cur, text);
+        // Accept printable ASCII only for now.
+        // This includes space and punctuation, ignores Enter/Tab/special keys/non-ASCII
+        // and prevents replacement input from introducing new lines.
+        // TODO: unicode replacement after adding UTF-8 aware behaviour
+        if (key.codepoint < 0x20 or key.codepoint > 0x7e) return;
+        const start = self.sel.min();
+        const end = self.buffer.posForwardOrEnd(self.sel.max());
+        const text = try self.buffer.sliceRange(start, end, self.alloc);
+        defer self.alloc.free(text);
+        const char: u8 = @intCast(key.codepoint);
+        var has_replaceable_bytes = false;
+        for (text) |*byte| {
+            if (byte.* != '\n') {
+                byte.* = char;
+                has_replaceable_bytes = true;
+            }
         }
-        self.buffer.replaceText(hi, text);
+        if (has_replaceable_bytes) _ = try self.applyEdit(start, end, text);
         self.mode = .normal;
+    }
+}
+
+test "replaceKey leaves newline-only and EOF-only selections clean" {
+    for ([_]bool{ false, true }) |at_eof| {
+        var editor = try initTestEditor(if (at_eof) "ab" else "ab\ncd");
+        defer editor.deinit();
+        const selected = Pos{ .col = 2 };
+        editor.sel = .{ .anchor = selected, .head = selected };
+        editor.mode = .replace;
+        editor.goal_col = 2;
+        try editor.register.appendSlice(editor.alloc, "saved");
+        editor.buffer.modified = false;
+
+        try editor.replaceKey(.{ .codepoint = '!' });
+
+        try std.testing.expectEqual(@as(usize, if (at_eof) 1 else 2), editor.buffer.lineCount());
+        try std.testing.expectEqualStrings("ab", editor.buffer.line(0));
+        if (!at_eof) try std.testing.expectEqualStrings("cd", editor.buffer.line(1));
+        try std.testing.expectEqualDeep(Selection{ .anchor = selected, .head = selected }, editor.sel);
+        try std.testing.expectEqual(@as(usize, 2), editor.goal_col);
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqualStrings("saved", editor.register.items);
+        try std.testing.expect(!editor.buffer.modified);
+    }
+}
+
+test "replaceKey ignores unsupported input without changing editor state" {
+    for ([_]u21{ vaxis.Key.enter, vaxis.Key.tab, vaxis.Key.left, 0xe9 }) |codepoint| {
+        var editor = try initTestEditor("ab\ncd");
+        defer editor.deinit();
+        const original_sel: Selection = .{ .anchor = .{ .row = 1, .col = 1 }, .head = .{} };
+        editor.sel = original_sel;
+        editor.mode = .replace;
+        editor.goal_col = 0;
+        try editor.register.appendSlice(editor.alloc, "saved");
+        editor.buffer.modified = false;
+
+        try editor.replaceKey(.{ .codepoint = codepoint });
+
+        try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+        try std.testing.expectEqualStrings("ab", editor.buffer.line(0));
+        try std.testing.expectEqualStrings("cd", editor.buffer.line(1));
+        try std.testing.expectEqualDeep(original_sel, editor.sel);
+        try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+        try std.testing.expectEqual(Mode.replace, editor.mode);
+        try std.testing.expectEqualStrings("saved", editor.register.items);
+        try std.testing.expect(!editor.buffer.modified);
+    }
+}
+
+test "replaceKey preserves editor state at every multiline replacement allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing.allocator();
+        var editor: Editor = .{ .alloc = alloc, .io = undefined, .buffer = try .init(alloc) };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "ab\ncd");
+        try editor.register.appendSlice(alloc, "saved");
+        const original_sel: Selection = .{ .anchor = .{ .row = 1, .col = 1 }, .head = .{} };
+        editor.sel = original_sel;
+        editor.mode = .replace;
+        editor.goal_col = 0;
+        editor.buffer.modified = false;
+        failing.fail_index = failing.alloc_index + offset;
+
+        if (editor.replaceKey(.{ .codepoint = '!' })) |_| {
+            try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("!!", editor.buffer.line(0));
+            try std.testing.expectEqualStrings("!!", editor.buffer.line(1));
+            try std.testing.expectEqualDeep(original_sel, editor.sel);
+            try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+            try std.testing.expectEqual(Mode.normal, editor.mode);
+            try std.testing.expectEqualStrings("saved", editor.register.items);
+            try std.testing.expect(editor.buffer.modified);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("ab", editor.buffer.line(0));
+            try std.testing.expectEqualStrings("cd", editor.buffer.line(1));
+            try std.testing.expectEqualDeep(original_sel, editor.sel);
+            try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+            try std.testing.expectEqual(Mode.replace, editor.mode);
+            try std.testing.expectEqualStrings("saved", editor.register.items);
+            try std.testing.expect(!editor.buffer.modified);
+        }
+    }
+}
+
+test "replaceKey preserves newlines and selection direction in multiline replacement" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor = try initTestEditor("ab\ncd");
+        defer editor.deinit();
+        editor.mode = .replace;
+        editor.sel = .{ .anchor = .{}, .head = .{ .row = 1, .col = 1 } };
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        const original_sel = editor.sel;
+        editor.goal_col = editor.sel.head.col;
+        const original_goal = editor.goal_col;
+        try editor.register.appendSlice(editor.alloc, "saved register");
+        editor.buffer.modified = false;
+
+        try editor.replaceKey(.{ .codepoint = '!' });
+
+        try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+        try std.testing.expectEqualStrings("!!", editor.buffer.line(0));
+        try std.testing.expectEqualStrings("!!", editor.buffer.line(1));
+        try std.testing.expectEqualDeep(original_sel, editor.sel);
+        try std.testing.expectEqual(original_goal, editor.goal_col);
+        try std.testing.expectEqual(Mode.normal, editor.mode);
+        try std.testing.expectEqualStrings("saved register", editor.register.items);
+        try std.testing.expect(editor.buffer.modified);
     }
 }
 
