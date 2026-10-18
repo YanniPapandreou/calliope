@@ -2479,7 +2479,7 @@ test "R in normal/select mode replaces selection with yanked text and preserves 
 // Opening lines
 // ---------------------------------------------------------------------------
 
-/// Open `count` empty lines below the cursor and enter insert mode.
+/// Open `count` empty lines below the selection head and enter insert mode.
 fn openBelow(self: *Editor, count: usize) !void {
     std.debug.assert(count > 0);
     const newlines = try self.alloc.alloc(u8, count);
@@ -2546,7 +2546,7 @@ test "count with o opens several new lines below" {
     }
 }
 
-/// Open `count` empty lines above the cursor and enter insert mode.
+/// Open `count` empty lines above the selection anchor and enter insert mode.
 fn openAbove(self: *Editor, count: usize) !void {
     std.debug.assert(count > 0);
     const newlines = try self.alloc.alloc(u8, count);
