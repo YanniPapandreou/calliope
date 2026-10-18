@@ -2482,12 +2482,44 @@ test "R in normal/select mode replaces selection with yanked text and preserves 
 /// Open `count` empty lines below the cursor and enter insert mode.
 fn openBelow(self: *Editor, count: usize) !void {
     std.debug.assert(count > 0);
-    for (0..count) |_| {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = self.buffer.lineLen(row) });
-        self.moveTo(.{ .row = row + 1, .col = 0 }, false);
-    }
+    const newlines = try self.alloc.alloc(u8, count);
+    defer self.alloc.free(newlines);
+    @memset(newlines, '\n');
+    const max_pos = self.sel.max();
+    const start: Pos = .{ .row = max_pos.row, .col = self.buffer.lineLen(max_pos.row) };
+    const pos = try self.applyEdit(start, start, newlines);
+    self.moveTo(pos, false);
     self.enterInsert();
+}
+
+test "openBelow opens below the maximum row of a multiline selection" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
+        defer editor.deinit();
+        editor.mode = .select;
+        editor.sel = .{ .anchor = .{ .row = 1, .col = 8 }, .head = .{ .row = 2, .col = 9 } };
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        editor.buffer.modified = false;
+
+        try editor.openBelow(1);
+
+        const expected_lines = [_][]const u8{
+            "Hello from Calliope!",
+            "This is the best editor ever!",
+            "Yes it really is!",
+            "",
+            "Agree?",
+        };
+        try std.testing.expectEqual(expected_lines.len, editor.buffer.lineCount());
+        for (expected_lines, 0..) |expected, row| {
+            try std.testing.expectEqualStrings(expected, editor.buffer.line(row));
+        }
+        try std.testing.expectEqualDeep(Pos{ .row = 3 }, editor.sel.head);
+        try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+        try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+        try std.testing.expectEqual(Mode.insert, editor.mode);
+        try std.testing.expect(editor.buffer.modified);
+    }
 }
 
 test "o opens a new line below" {
@@ -2517,12 +2549,44 @@ test "count with o opens several new lines below" {
 /// Open `count` empty lines above the cursor and enter insert mode.
 fn openAbove(self: *Editor, count: usize) !void {
     std.debug.assert(count > 0);
-    for (0..count) |_| {
-        const row = self.sel.head.row;
-        try self.buffer.splitLine(.{ .row = row, .col = 0 });
-        self.moveTo(.{ .row = row, .col = 0 }, false);
-    }
+    const newlines = try self.alloc.alloc(u8, count);
+    defer self.alloc.free(newlines);
+    @memset(newlines, '\n');
+    const min_pos = self.sel.min();
+    const start: Pos = .{ .row = min_pos.row };
+    const pos = try self.applyEdit(start, start, newlines);
+    self.moveTo(.{ .row = pos.row - count }, false);
     self.enterInsert();
+}
+
+test "openAbove opens above the minimum row of a multiline selection" {
+    for ([_]bool{ false, true }) |reverse| {
+        var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
+        defer editor.deinit();
+        editor.mode = .select;
+        editor.sel = .{ .anchor = .{ .row = 1, .col = 8 }, .head = .{ .row = 2, .col = 9 } };
+        if (reverse) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
+        editor.buffer.modified = false;
+
+        try editor.openAbove(1);
+
+        const expected_lines = [_][]const u8{
+            "Hello from Calliope!",
+            "",
+            "This is the best editor ever!",
+            "Yes it really is!",
+            "Agree?",
+        };
+        try std.testing.expectEqual(expected_lines.len, editor.buffer.lineCount());
+        for (expected_lines, 0..) |expected, row| {
+            try std.testing.expectEqualStrings(expected, editor.buffer.line(row));
+        }
+        try std.testing.expectEqualDeep(Pos{ .row = 1 }, editor.sel.head);
+        try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+        try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+        try std.testing.expectEqual(Mode.insert, editor.mode);
+        try std.testing.expect(editor.buffer.modified);
+    }
 }
 
 test "O opens a new line above" {
@@ -2546,6 +2610,64 @@ test "count with O opens several new lines above" {
     const expected_lines = [_][]const u8{ "", "", "", "Hello from Calliope!" };
     for (expected_lines, 0..) |expected, i| {
         try std.testing.expectEqualStrings(expected, editor.buffer.line(i));
+    }
+}
+
+test "counted line opening preserves editor state at every allocation failure" {
+    for ([_]bool{ false, true }) |above| {
+        var offset: usize = 0;
+        while (true) : (offset += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            const alloc = failing.allocator();
+            var editor: Editor = .{
+                .alloc = alloc,
+                .io = undefined,
+                .buffer = try .init(alloc),
+            };
+            defer editor.deinit();
+            _ = try editor.buffer.insertText(.{}, "one\ntwo\nthree\nfour");
+            try editor.register.appendSlice(alloc, "saved register");
+            const original_sel: Selection = .{
+                .anchor = .{ .row = 2, .col = 3 },
+                .head = .{ .row = 1, .col = 1 },
+            };
+            editor.sel = original_sel;
+            editor.mode = .select;
+            editor.goal_col = 1;
+            editor.buffer.modified = false;
+            failing.fail_index = failing.alloc_index + offset;
+
+            const result = if (above) editor.openAbove(3) else editor.openBelow(3);
+            if (result) |_| {
+                const expected_above = [_][]const u8{ "one", "", "", "", "two", "three", "four" };
+                const expected_below = [_][]const u8{ "one", "two", "three", "", "", "", "four" };
+                const expected = if (above) expected_above else expected_below;
+                try std.testing.expectEqual(expected.len, editor.buffer.lineCount());
+                for (expected, 0..) |line_text, row| {
+                    try std.testing.expectEqualStrings(line_text, editor.buffer.line(row));
+                }
+                const cursor = Pos{ .row = if (above) 1 else 5 };
+                try std.testing.expectEqualDeep(cursor, editor.sel.head);
+                try std.testing.expectEqualDeep(cursor, editor.sel.anchor);
+                try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+                try std.testing.expectEqual(Mode.insert, editor.mode);
+                try std.testing.expectEqualStrings("saved register", editor.register.items);
+                try std.testing.expect(editor.buffer.modified);
+                break;
+            } else |err| {
+                if (err != error.OutOfMemory) return err;
+                const original_lines = [_][]const u8{ "one", "two", "three", "four" };
+                try std.testing.expectEqual(original_lines.len, editor.buffer.lineCount());
+                for (original_lines, 0..) |line_text, row| {
+                    try std.testing.expectEqualStrings(line_text, editor.buffer.line(row));
+                }
+                try std.testing.expectEqualDeep(original_sel, editor.sel);
+                try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+                try std.testing.expectEqual(Mode.select, editor.mode);
+                try std.testing.expectEqualStrings("saved register", editor.register.items);
+                try std.testing.expect(!editor.buffer.modified);
+            }
+        }
     }
 }
 
