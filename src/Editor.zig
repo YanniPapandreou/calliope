@@ -2271,13 +2271,76 @@ test "paste rejects count overflow without changing editor state" {
 }
 
 /// Replace the selection with the register and select the replacement in its original direction.
+/// Note: if register is empty this is a no-op.
 fn replaceSelectionWithRegister(self: *Editor) !void {
+    if (self.register.items.len == 0) return;
     const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
-    try self.deleteSelection(false);
+    const start = self.sel.min();
+    const end = self.buffer.posForwardOrEnd(self.sel.max());
+    const pos = try self.applyEdit(start, end, self.register.items);
+    self.sel.anchor = start;
+    self.sel.head = self.buffer.posBackwardOrEnd(pos);
     self.mode = .normal;
-    try self.paste(.before, 1);
     if (reversed) std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
     self.goal_col = self.sel.head.col;
+}
+
+test "replaceSelectionWithRegister is a no-op when register is empty" {
+    var editor = try initTestEditor("hello there");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{}, .head = .{ .col = 4 } };
+    editor.buffer.modified = false;
+    try editor.replaceSelectionWithRegister();
+    try expectSelectedText(&editor, "hello");
+    try std.testing.expectEqualStrings("hello there", editor.buffer.line(0));
+    try std.testing.expect(!editor.buffer.modified);
+}
+
+test "replaceSelectionWithRegister preserves editor state at every allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "Hello from the best editor, VScode!");
+        try editor.register.appendSlice(editor.alloc, "Calliope");
+        const sel: Selection = .{ .anchor = .{ .col = 28 }, .head = .{ .col = 33 } };
+        const goal_col: usize = 33;
+        editor.sel = sel;
+        editor.goal_col = goal_col;
+        editor.buffer.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.replaceSelectionWithRegister()) |_| {
+            // Success: check the resulting state, then break
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("Hello from the best editor, Calliope!", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Pos{ .col = 28 }, editor.sel.anchor);
+            try std.testing.expectEqualDeep(Pos{ .col = 35 }, editor.sel.head);
+            try std.testing.expectEqual(35, editor.goal_col);
+            try std.testing.expectEqual(Mode.normal, editor.mode);
+            try std.testing.expect(editor.buffer.modified);
+            try std.testing.expectEqualStrings("Calliope", editor.register.items);
+            break;
+        } else |err| {
+            // Failures: err is the returned error
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("Hello from the best editor, VScode!", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(sel, editor.sel);
+            try std.testing.expectEqualDeep(Mode.normal, editor.mode);
+            try std.testing.expectEqual(goal_col, editor.goal_col);
+            try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqualStrings("Calliope", editor.register.items);
+            if (err != error.OutOfMemory) return err;
+        }
+    }
 }
 
 test "paste in normal mode moves selection to pasted text" {

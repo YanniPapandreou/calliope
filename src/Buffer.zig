@@ -327,6 +327,11 @@ pub fn posBackward(self: *const Buffer, pos: Pos) ?Pos {
     return null;
 }
 
+/// Return the previous byte position, retaining `pos` when already at buffer start.
+pub fn posBackwardOrEnd(self: *const Buffer, pos: Pos) Pos {
+    return self.posBackward(pos) orelse pos;
+}
+
 // ---------------------------------------------------------------------------
 // Text insertion
 // ---------------------------------------------------------------------------
