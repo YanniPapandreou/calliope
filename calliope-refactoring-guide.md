@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 17 October 2026
+## Implementation progress — 18 October 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 17 October 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 18 October 2026.
 
 Implemented:
 
@@ -27,21 +27,23 @@ Implemented:
 - `deleteSelection` now converts the inclusive selection to a half-open range and uses `applyEdit`. Optional yank bytes are prepared with existing `copyRange` behavior in a temporary `ArrayList` before deletion. After success, the entire register list is swapped, then selection collapses. This preserves register/text/editor state on failure without fallible rollback. The failure-offset test uses a reversed selection in `"hello"` and a long original register value, exercising different register capacities.
 - `changeSelection` extracts `deleteSelection(true)` followed by `enterInsert`; both normal/select `c` bindings call it. Mode changes only after successful deletion. Extraction was reviewed and the suite passes; no dedicated change-command failure test has been added.
 
-Next migration:
+- Counted paste now checks `register.len * count` with `std.math.mul`, reserves the complete payload, and performs one insertion through `applyEdit`. Normal/select policies and goal updates are preserved. Tests cover counted multiline paste allocation failures in both modes/directions and overflow preserving state.
+- `replaceSelectionWithRegister` performs one replacement, selects the replacement in the original direction, and enters normal mode after success. Empty register is intentionally now a complete no-op (changed from the original delete-then-paste behavior). Integration, empty-register, and allocation-failure tests are present.
+- `openBelow` and `openAbove` prepare `count` newline bytes and insert them in one edit. Intentional multiline-selection policy: below the maximum selected row / above the minimum selected row, independent of direction. Below finishes on the last inserted blank line; above on the first. Tests cover both directions, counts, and counted-opening allocation failures.
+- `replaceKey` is fallible and `handleKey` propagates errors. It accepts printable ASCII only; Escape exits, unsupported input is ignored while remaining in replace mode. It copies the exact selected bytes, replaces non-newline bytes, and applies one edit, preserving newline positions and selection direction. Newline-only/EOF-only selections skip mutation and remain clean while exiting replace mode. Tests cover multiline direction, unsupported inputs, boundary selections, and allocation failures.
+- Whole-project mutation audit completed: no user-edit bypasses of `applyEdit`, no direct line-storage writes outside Buffer, and no storage mutation in main/build. Remaining low-level insertion calls are Buffer implementation or test setup. Loading and lifecycle storage changes are explicit exceptions. Unused `replaceText` and legacy test-only `deleteRange` have now been removed from current source.
 
-- Migrate paste through `applyEdit` in normal/select modes, including counts. Counted paste must be one atomic operation, preserving existing ordering, selection/mode behavior, and register contents. Guard count/size overflow. This migration has not started.
+Next task: **make `Buffer.loadFile` failure-atomic**. Stage all replacement lines and the owned path, then publish together after all allocations succeed. Preserve tab expansion and trailing-newline behavior. Failure must retain original text/path/dirty state; success establishes a clean document. Loading remains separate from `applyEdit` and will clear history when history exists.
 
-Remaining: a complete documented production-mutation audit; paste/register replacement/line opening/replace-key migration; richer edit results; command dispatch and configurable bindings; history, transactions, and saved-revision tracking; loading error safety and broader failure tests.
-
-Performance: full-document staging caused noticeable typing latency when editing `src/Editor.zig`. The single-line fast path avoids rebuilding unrelated lines, but still allocates/copies the edited line. Multiline edits retain the full-document fallback and its temporary memory cost. No benchmark or post-optimization latency measurement has been recorded.
+Remaining: loading error safety; richer edit results; command dispatch/configurable bindings; undo/history, transactions and saved-revision tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
 Current foundations:
 
 - `Selection` is inclusive and directional; equal endpoints select one character, with EOF requiring special treatment.
 - `Pos` uses rows and **byte** columns. Newlines are implicit between stored lines; the last line-end is EOF, not a newline.
-- `insertText` returns the position after insertion. `deleteRange` and `copyRange` take inclusive endpoints.
+- `insertText` returns the position after insertion and remains a storage/test helper. `copyRange` takes inclusive endpoints; legacy `deleteRange` was removed.
 - `posAfterInsertion` and `posAfterDeletion` already remap positions. Editing is spread across typing, backspace, paste, replacement, and line opening.
-- There is no undo history in these two files. `replaceText` writes a byte directly and does not set `modified`.
+- There is no undo history yet. The unused direct-byte `replaceText` method has been removed.
 
 ## Architecture and responsibilities
 
@@ -126,7 +128,7 @@ Command-specific policies must remain visible:
 - `insertBytes`: remap anchor, move head to inserted end, update `goal_col`. Preserve original selected text while typing before a selection, including reverse selections and multiline inserts. Insert-mode Escape currently changes mode without collapsing it.
 - Backspace: ordinary deletion is `[prev,head)`; empty matching pairs delete `[prev,forward(head))`. Remap anchor and move head to `prev`; beginning-of-buffer is a no-op.
 - Normal paste selects inserted text; select-mode paste remaps both endpoints to preserve the original selected text. Preserve the current repeated-insertion order and mode transitions.
-- Register replacement preserves original selection direction; an empty register currently still permits deletion through the existing composite operation.
+- Register replacement preserves original selection direction; an empty register is now explicitly a complete no-op.
 - Auto-pair decisions inspect original neighbors. Brackets and symmetric quotes have different alphanumeric rules. Insert the opener and closer atomically, leave the cursor between them, and remap the anchor exactly as current behavior requires. One returned insertion endpoint is not automatically the desired cursor.
 
 Capture these behaviors in tests before replacing helpers. Avoid a generic “every edit collapses the selection” rule.
@@ -134,16 +136,16 @@ Capture these behaviors in tests before replacing helpers. Avoid a generic “ev
 ## Incremental migration checklist
 
 - [x] Establish a passing baseline and add direct insertion behavior tests; retain keypress integration tests.
-- [ ] Complete and document the audit of **all** production mutations: calls to `insertText`, `insertSlice`, `splitLine`, `deleteRange`, `replaceText`, and writes to `lines.items`/line bytes. An initial repository search was performed; the final inventory remains outstanding.
+- [x] Complete whole-project mutation audit: all user edits cross `applyEdit`; remaining storage/loading/lifecycle/test exceptions are documented above. Repeat when adding history.
 - [x] Add range validation, exact slicing, and staged atomic buffer replacement with newline/EOF contract tests and representative allocation-failure loops. Keep existing buffer methods during transition. The illustrative delete-then-insert adapter was not used in production.
 - [x] Introduce `applyEdit` without history first. Migrate `insertBytes`; Enter and Tab already feed it through `insertKey`. Current return type is `!Pos`; richer results remain planned.
 - [x] Migrate `insertTypedText` to one atomic pair insertion; test reversed selection and representative pairing allocation failures.
 - [x] Migrate `backspace` through half-open `applyEdit` ranges and test representative pair-deletion allocation failures. Retain inclusive `backspaceEnd` and convert its result before mutation.
 - [x] Migrate `deleteSelection`, preserving optional yank and selection collapse with staged register publication and allocation-failure coverage; extract change-selection behavior (`c`) into `changeSelection` and route both bindings through it.
-- [ ] Migrate both branches of `paste`, including counts. Make a counted paste one transaction; guard count/size overflow.
-- [ ] Migrate `replaceSelectionWithRegister` to one replacement, with directional selection preserved.
-- [ ] Migrate `openBelow`/`openAbove` from `splitLine` to newline insertion at line end/start, preserving counts and the different final cursor positions.
-- [ ] Migrate `replaceKey` into a fallible command and propagate errors through `handleKey`. Define replacement over selected newlines/EOF explicitly: direct `replaceText` indexing is unsafe there. Preserve line breaks by default unless changing them is intentional; retain one transaction for the whole selection.
+- [x] Migrate both branches of `paste`, including counts. Make a counted paste one atomic edit (history transactions remain future work); guard count/size overflow.
+- [x] Migrate `replaceSelectionWithRegister` to one replacement, with directional selection preserved.
+- [x] Migrate `openBelow`/`openAbove` from `splitLine` to newline insertion at line end/start, preserving counts and the different final cursor positions; multiline selection uses max/min row explicitly.
+- [x] Migrate `replaceKey` into a fallible command and propagate errors through `handleKey`. Preserve line breaks, handle EOF safely, accept printable ASCII, and use one atomic edit for the whole selection; boundary/ignored-input/failure tests are present.
 - [ ] Audit document loading separately: `open`/`loadFile` establish a new document baseline and clear history. Path/status/register/count/command-line changes are not text edits. Saving establishes the clean revision.
 - [ ] Extract remaining key-handler behavior into commands, then route default bindings through dispatch. Test setup may still initialize buffers directly; loading and storage internals are explicit exceptions.
 - [ ] Add history once every user text mutation crosses the edit boundary. Repeat the mutation audit to catch bypasses and centralize dirty-state updates.
@@ -199,7 +201,7 @@ Keep this interface storage-independent. A later rope can implement validation, 
 
 Cover empty buffers (always at least one line), EOF-only selection, missing/final/repeated trailing newlines, empty middle lines, reversed and multiline selections, deleting only a newline or the entire document, insertion at EOF, empty replacement/register, large counts, and non-ASCII input. Byte columns are not display columns or grapheme indices; avoid unchecked `u8` casts of arbitrary key codepoints.
 
-Legacy multiline `insertText` can commit earlier chunks before a later allocation fails. `deleteRange` can shrink the first line before a failing tail append; it also sets `modified` before success. `loadFile` discards old contents before all replacement allocations succeed. These methods remain during migration. `replaceRange` stages changes and does not expose partial mutations; separate successful edits in a compound command still require command-level atomicity.
+Internal multiline `insertText` can commit earlier chunks before a later allocation fails; production replacement uses it only on staged storage. Legacy `deleteRange` has been removed. `loadFile` discards old contents before all replacement allocations succeed. Loading is the next error-safety task. `replaceRange` stages changes and does not expose partial mutations; separate successful edits in a compound command still require command-level atomicity.
 
 For a practical first implementation, stage replacement lines and required history/register storage before publishing changes; swapping staged storage is easier to reason about than fallible rollback. A full temporary buffer is acceptable initially, with its memory cost documented; optimize to affected-line staging later. Do not retain line pointers across list reallocations. Copy replacement text if it aliases mutable buffer storage. Use `errdefer` for staged allocations and owned history bytes.
 
@@ -213,4 +215,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 17 October 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 18 October 2026. This does not mean the remaining acceptance criteria are complete.

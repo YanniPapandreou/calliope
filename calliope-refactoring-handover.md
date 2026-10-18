@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 17 October 2026.
+Updated: 18 October 2026.
 
 ## Working agreement
 
@@ -12,9 +12,9 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 17 October 2026 after reviewing `changeSelection` and both `c` bindings.
+- Latest `zig build test`: passed on 18 October 2026 after the mutation audit and removal of legacy buffer mutators.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
-- At handover inspection, `src/Editor.zig` had local modifications and `test_input.txt` was untracked. Earlier buffer work is present in the current source despite not appearing as a working-tree diff. Do not reset or overwrite user changes, or assume all session work is uncommitted.
+- At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
 
 ## Completed implementation
@@ -68,13 +68,33 @@ Historical missing-opener regression was fixed before this stage; neither that f
 - `deleteSelection preserves editor and register state at every allocation failure` tests `"hello"` with reversed inclusive selection anchor 3/head 1, select mode, goal 1, clean buffer, and a roughly 100-byte original register constant. On success it checks `"ho"`, register `"ell"`, collapsed column 1, same mode, goal 1, dirty state. OOM preserves all original state including the long register value. Fresh allocator/editor per offset; unexpected errors propagate.
 - `changeSelection` now calls `try deleteSelection(true)` then `enterInsert()`. Normal and select `c` bindings both call this method. Behavior matches the extracted code and mode changes only after success. No dedicated new change-command test was added; suite passes.
 
-## Immediate next task: paste
+## Completed since 17 October: remaining user edits and audit
 
-The user is pausing here. On resume, inspect current source, run the tests, and briefly describe the paste migration without detailed hints unless asked.
+- Paste: checked size multiplication, exact capacity reservation, repeated payload via `appendSliceAssumeCapacity`, one `applyEdit`, then mode-specific selection and goal updates. Direct paste retains its input mode; existing key handlers retain mode transitions. Added counted multiline allocation-failure test for normal/select and before/after, and overflow-state test.
+- Register replacement: empty register early return intentionally changes original behavior to a complete no-op. Otherwise one `applyEdit` replaces inclusive selection converted to half-open. Anchor is reset to start, head to predecessor of inserted endpoint, direction restored with swap, mode becomes normal, goal follows head. Tests include existing both-mode/direction integration, empty-register no-op, and allocation failures with register preservation. An intermediate test accidentally called backspace and was corrected.
+- Opening: count newline bytes allocated and filled before a single `applyEdit`. `openBelow` inserts at the maximum selection row's end and finishes at inserted endpoint. `openAbove` inserts at minimum row column zero and finishes at first new blank row. This intentionally makes multiline operation independent of selection direction. New tests check all lines and editor state for both directions; failure-offset test covers count 3 above/below, preserving register too.
+- Replace mode: `replaceKey` returns `!void`; dispatch uses `try`. Escape exits to normal. Other inputs outside printable ASCII 0x20..0x7e return without mutation or leaving replace mode; Unicode support deferred. It copies exact `[min, posForwardOrEnd(max))` bytes, rewrites non-newlines, applies one edit if any non-newline bytes exist, then enters normal. Selection and goal remain unchanged. Tests cover multiline forward/reverse selection, newline-only/EOF-only clean behavior, Enter/Tab/left/non-ASCII ignored inputs, and multiline allocation-failure state preservation. Newline-only fix skips `applyEdit`; allocation for slicing may still fail before mode exit. Replacing a character with the same byte can still mark dirty; general equal-content no-op detection is not implemented.
+- User requested some full tests/code explicitly; those were added by the assistant. Default preference remains brief migration goals and hints only on request.
 
-Migrate both normal/select branches of `paste` through `applyEdit`, including counts. A counted paste must be one atomic operation with overflow checks and all preparation before publication. Preserve repeated-insertion order, inserted-text selection in normal mode, original-text selection remapping in select mode, existing mode transitions, and unchanged register contents. The paste migration has been proposed but not started.
+### Mutation audit result
 
-Existing paste/count/directional selection integration tests should remain. Add focused command/failure coverage appropriate to the implementation. `replaceSelectionWithRegister` still uses a composite operation and is a later migration, even though its deletion component now crosses `applyEdit`.
+Searched all project-owned Zig source/build files and mutation references, excluding vendored dependencies and generated/cache files. All user mutations route through `Editor.applyEdit`, whose only production buffer replacement call is `Buffer.replaceRange`. No direct writes to line storage outside Buffer. `main.zig` and `build.zig` do not mutate document storage.
+
+Remaining insertion helpers: `insertText` is used by the temporary Buffer inside multiline replacement and by tests/test helper `initTestEditor`; it calls `splitLine`/`insertSlice` internally. Direct writes/swaps are Buffer storage implementation, initialization/deinitialization, or `loadFile`. Read-only `line()` returns `[]const u8`.
+
+Unused `replaceText` and legacy `deleteRange` (previously called only by four Buffer tests) were removed by the user. Current source confirms neither function remains. Tests pass after removal. Earlier handover references to retaining these methods are historical.
+
+This audit confirms the edit boundary, not all error-safety properties. In particular `loadFile` is destructive before all allocations finish, and standalone `yankQuiet` still clears then appends the register (not text editing; separate register error-safety work).
+
+## Immediate next task: failure-atomic loading
+
+The user is pausing before starting this task. `Buffer.loadFile` currently reads bytes, destroys old lines, rebuilds lines with CR trimming/tab expansion, then frees/reallocates the path and marks clean. Allocation failure can leave partial contents or invalid path ownership.
+
+Migration goal: stage all new line storage and an owned new path, then publish together only after all fallible work succeeds. Preserve existing CR trimming, tab expansion, empty-document and final/repeated-newline behavior. On failure keep original text, path, and dirty state unchanged; on success install the new document and mark clean. Handle a supplied path that may borrow the old path safely. Keep loading separate from `applyEdit`; later successful loading clears history and establishes a baseline.
+
+Existing Buffer load/save test uses an I/O context; inspect it for test setup. Add meaningful allocation-failure coverage including path allocation and leak checks. Review `Editor.open` error handling as needed; distinguish buffer atomicity from outer status/path policies. No implementation of atomic loading has started.
+
+Do not jump directly to history. First guide this loading task with the same user-written workflow and few initial hints.
 
 ## Performance decision
 
@@ -84,22 +104,20 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 
 ## Remaining roadmap and cautions
 
-- Complete a documented whole-repository mutation inventory; the initial search is not final acceptance.
-- Atomic pairing, backspace, deleteSelection, and changeSelection extraction are complete. Next is counted paste in both modes.
-- Delete/yank/change-selection, paste with counts, register replacement, open above/below, and fallible replace-key handling.
-- Preserve inclusive directional UI selections; edits alone use half-open ranges. EOF is valid, and an empty edit must not mark dirty.
-- Add richer edit results/position mapping as needed; the current `!Pos` wrapper is intentionally an initial stage.
-- Compound commands must stage register/editor/history state too; an atomic Buffer edit alone does not make multiple edits atomic.
-- Legacy direct mutators and loading remain unsafe on some allocation failures. Undo/history, transaction grouping, revision-based dirty state, typed command dispatch, configurable bindings, and storage migration are not implemented.
-- Do not add history until all user mutations cross the edit boundary and bypasses are audited.
-- Borrowed slices point into storage; do not access them after successful replacement frees that storage. The alias test passes because replacement bytes are copied before publication.
+- All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
+- Next is failure-atomic loading, followed by richer edit results and history/transactions/revision-based dirty tracking as appropriate to the design guide. Command extraction/typed dispatch/configurable bindings are still incomplete.
+- `applyEdit` still returns only `!Pos`; no history, removed-byte recording, or mapping object exists. Commands use existing mapping helpers.
+- Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
+- Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
+- Borrowed input slices must not be used after replacement frees original storage.
+- Single-line optimization remains; multiline replacements still rebuild the full document. No post-optimization user latency measurement is recorded.
 
 ## Continuing on another computer
 
-Carry the current source changes and both Markdown files to the other computer through the user's normal Git workflow. This session did not commit or push changes. The handover is documentation, not a substitute for the actual source changes. Use relative repository paths on the new machine; the workspace path above is specific to this computer.
+Carry the current source changes and both Markdown files to the other computer through the user's normal Git workflow. The assistant did not commit or push changes; verify local branch/commit and remote synchronization yourself. The handover is documentation, not a substitute for the actual source changes. Use relative repository paths on the new machine; the workspace path above is specific to this computer.
 
 Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at a compatible revision (see `build.zig.zon`). Do not assume local caches or generated files transfer. Run `zig build test` on arrival before continuing; inspect current source in case additional work has happened since this snapshot.
 
 ## Suggested opening after handover
 
-The user paused after completing change-command extraction. Latest reviewed tests passed on 17 October 2026. Next is paste through `applyEdit`, with counted paste atomic and current selection/mode/register behavior preserved. Give the migration goal briefly and let the user attempt it; offer more hints only if requested.
+The user paused after finishing user-edit migrations, auditing mutation routes, and removing legacy buffer mutators. Latest tests passed on 18 October 2026. Next: make `Buffer.loadFile` failure-atomic with staged lines/path, retaining existing loading behavior and preserving old state on failure. Check current checkout and run tests first; explain the migration goal briefly, with more hints only if asked.
