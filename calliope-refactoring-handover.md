@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 18 October 2026.
+Updated: 19 October 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 18 October 2026 after the mutation audit and removal of legacy buffer mutators.
+- Latest `zig build test`: passed on 19 October 2026 with the new loading allocation-failure test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -84,17 +84,28 @@ Remaining insertion helpers: `insertText` is used by the temporary Buffer inside
 
 Unused `replaceText` and legacy `deleteRange` (previously called only by four Buffer tests) were removed by the user. Current source confirms neither function remains. Tests pass after removal. Earlier handover references to retaining these methods are historical.
 
-This audit confirms the edit boundary, not all error-safety properties. In particular `loadFile` is destructive before all allocations finish, and standalone `yankQuiet` still clears then appends the register (not text editing; separate register error-safety work).
+This audit confirms the edit boundary, not all error-safety properties. Loading is now staged as described below. Standalone `yankQuiet` still clears then appends the register (not text editing; separate register error-safety work).
 
-## Immediate next task: failure-atomic loading
+## Completed on 19 October: failure-atomic Buffer loading
 
-The user is pausing before starting this task. `Buffer.loadFile` currently reads bytes, destroys old lines, rebuilds lines with CR trimming/tab expansion, then frees/reallocates the path and marks clean. Allocation failure can leave partial contents or invalid path ownership.
+`loadFile` keeps file reading and parsing behavior but builds `temp_lines` instead of mutating `self.lines`. A defer deinitializes every contained Line, then the outer ArrayList. Each line under construction has its own loop-scoped errdefer until appended. It prepares `var temp_path: ?[]const u8 = try alloc.dupe(u8, path)` and optional deferred cleanup before publication. It swaps whole line lists and whole optional paths, then sets `modified = false`. No explicit pre-swap freeing/clearing remains and no allocation follows the first swap. This preserves old state on failure and frees old storage on success.
 
-Migration goal: stage all new line storage and an owned new path, then publish together only after all fallible work succeeds. Preserve existing CR trimming, tab expansion, empty-document and final/repeated-newline behavior. On failure keep original text, path, and dirty state unchanged; on success install the new document and mark clean. Handle a supplied path that may borrow the old path safely. Keep loading separate from `applyEdit`; later successful loading clears history and establishes a baseline.
+The user wrote the implementation. Explained implicit `[]u8` to `[]const u8` and optional coercions, whole optional-path swapping, and nested line-list cleanup. Earlier path-after-line-swap bug was corrected; it is not outstanding.
 
-Existing Buffer load/save test uses an I/O context; inspect it for test setup. Add meaningful allocation-failure coverage including path allocation and leak checks. Review `Editor.open` error handling as needed; distinguish buffer atomicity from outer status/path policies. No implementation of atomic loading has started.
+Assistant added, at explicit request, `loadFile preserves text path and dirty state at every allocation failure`. A temporary real file contains `a\tb\r\n\tsecond\n\n`; expected stored lines are `"a   b"`, `"    second"`, `""`, `""`. Each failure offset gets a fresh failing allocator and Buffer initialized with `"original\ndocument"`, owned path `"old-file.txt"`, dirty state true. Failure preserves all original state; success installs the new path and clean state. Temporary-file/path setup is outside injected allocations. Existing load/save trailing-newline tests remain. Full suite passed after adding this test; no implementation changes were made while adding it.
 
-Do not jump directly to history. First guide this loading task with the same user-written workflow and few initial hints.
+## Immediate next task: loading edge coverage, then edit results
+
+Add two focused tests before moving on:
+
+- Missing-file load preserves existing text, owned path, and dirty state.
+- Reload using `buf.loadFile(io, buf.path.?)` succeeds safely: supplied path borrows the old owned path. File contents should differ from current buffer so the load is meaningful. Current implementation duplicates before swapping/freeing, but this alias case has not been tested explicitly.
+
+Review `Editor.open` separately: it catches FileNotFound, calls setPath, and sets a status; successful load is followed by fallible status formatting. Do not claim outer-open atomicity based only on Buffer loading tests. No change to Editor.open has been made in this stage.
+
+After this small loading review, next architectural stage is enriching `applyEdit` results with the inserted endpoint and position mapping, keeping current command policies and tests. History remains unimplemented; do not jump into undo replay without planning owned edits, capacity reservation, transaction state, and saved-revision tracking.
+
+Continue user-written workflow: brief next goal, few hints initially; full code/tests only when requested.
 
 ## Performance decision
 
@@ -105,7 +116,7 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 ## Remaining roadmap and cautions
 
 - All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
-- Next is failure-atomic loading, followed by richer edit results and history/transactions/revision-based dirty tracking as appropriate to the design guide. Command extraction/typed dispatch/configurable bindings are still incomplete.
+- Buffer loading is now failure-atomic. Next: loading boundary/alias tests and outer-open review, then richer edit results and history/transactions/revision-based dirty tracking. Command extraction/typed dispatch/configurable bindings are still incomplete.
 - `applyEdit` still returns only `!Pos`; no history, removed-byte recording, or mapping object exists. Commands use existing mapping helpers.
 - Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
 - Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
@@ -120,4 +131,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-The user paused after finishing user-edit migrations, auditing mutation routes, and removing legacy buffer mutators. Latest tests passed on 18 October 2026. Next: make `Buffer.loadFile` failure-atomic with staged lines/path, retaining existing loading behavior and preserving old state on failure. Check current checkout and run tests first; explain the migration goal briefly, with more hints only if asked.
+Buffer loading is staged and its failure-offset test passes as of 19 October 2026. Check current checkout and run tests first. Next small task is missing-file and borrowed-owned-path reload coverage, then review Editor.open separately before moving to richer edit results/history. Give the goal briefly, with more hints only if asked.

@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 18 October 2026
+## Implementation progress — 19 October 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 18 October 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 19 October 2026.
 
 Implemented:
 
@@ -33,9 +33,12 @@ Implemented:
 - `replaceKey` is fallible and `handleKey` propagates errors. It accepts printable ASCII only; Escape exits, unsupported input is ignored while remaining in replace mode. It copies the exact selected bytes, replaces non-newline bytes, and applies one edit, preserving newline positions and selection direction. Newline-only/EOF-only selections skip mutation and remain clean while exiting replace mode. Tests cover multiline direction, unsupported inputs, boundary selections, and allocation failures.
 - Whole-project mutation audit completed: no user-edit bypasses of `applyEdit`, no direct line-storage writes outside Buffer, and no storage mutation in main/build. Remaining low-level insertion calls are Buffer implementation or test setup. Loading and lifecycle storage changes are explicit exceptions. Unused `replaceText` and legacy test-only `deleteRange` have now been removed from current source.
 
-Next task: **make `Buffer.loadFile` failure-atomic**. Stage all replacement lines and the owned path, then publish together after all allocations succeed. Preserve tab expansion and trailing-newline behavior. Failure must retain original text/path/dirty state; success establishes a clean document. Loading remains separate from `applyEdit` and will clear history when history exists.
+- `Buffer.loadFile` now stages a complete line list and an owned optional path before swapping either into the buffer. Deferred cleanup frees each staged line and its outer list on failure, or old storage after success; optional-path cleanup handles previously unnamed buffers. No fallible work follows publication. Existing parsing and clean-on-success behavior remain.
+- Loading failure-offset coverage starts from a dirty two-line document with an owned old path. A new file includes tabs, CRLF, and repeated trailing newlines. OOM preserves original text/path/dirty state; success checks expanded/trimmed lines, trailing empty lines, new path, and clean state. Existing load/save tests remain and the suite passes.
 
-Remaining: loading error safety; richer edit results; command dispatch/configurable bindings; undo/history, transactions and saved-revision tracking; broader failure tests. The audit establishes routing, not universal command error safety.
+Next task: **finish loading boundary coverage** with a missing-file test preserving old state and a reload test passing `buf.path.?` as the input path (borrowed from the same buffer). `Editor.open` has not been changed: review its status/new-file handling separately, without assuming Buffer atomicity makes outer operations atomic. Then introduce a richer edit result/position mapping before implementing history.
+
+Remaining: loading edge tests and outer-open review; richer edit results; command dispatch/configurable bindings; undo/history, transactions and saved-revision tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
 Current foundations:
 
@@ -146,7 +149,8 @@ Capture these behaviors in tests before replacing helpers. Avoid a generic “ev
 - [x] Migrate `replaceSelectionWithRegister` to one replacement, with directional selection preserved.
 - [x] Migrate `openBelow`/`openAbove` from `splitLine` to newline insertion at line end/start, preserving counts and the different final cursor positions; multiline selection uses max/min row explicitly.
 - [x] Migrate `replaceKey` into a fallible command and propagate errors through `handleKey`. Preserve line breaks, handle EOF safely, accept printable ASCII, and use one atomic edit for the whole selection; boundary/ignored-input/failure tests are present.
-- [ ] Audit document loading separately: `open`/`loadFile` establish a new document baseline and clear history. Path/status/register/count/command-line changes are not text edits. Saving establishes the clean revision.
+- [x] Make Buffer loading failure-atomic with staged lines/path and representative allocation-failure coverage. Loading is separate from user edits.
+- [ ] Finish loading edge tests and review `Editor.open` status/new-file policies. When history is added, successful loading clears history and establishes a baseline; saving establishes the clean revision.
 - [ ] Extract remaining key-handler behavior into commands, then route default bindings through dispatch. Test setup may still initialize buffers directly; loading and storage internals are explicit exceptions.
 - [ ] Add history once every user text mutation crosses the edit boundary. Repeat the mutation audit to catch bypasses and centralize dirty-state updates.
 
@@ -201,7 +205,7 @@ Keep this interface storage-independent. A later rope can implement validation, 
 
 Cover empty buffers (always at least one line), EOF-only selection, missing/final/repeated trailing newlines, empty middle lines, reversed and multiline selections, deleting only a newline or the entire document, insertion at EOF, empty replacement/register, large counts, and non-ASCII input. Byte columns are not display columns or grapheme indices; avoid unchecked `u8` casts of arbitrary key codepoints.
 
-Internal multiline `insertText` can commit earlier chunks before a later allocation fails; production replacement uses it only on staged storage. Legacy `deleteRange` has been removed. `loadFile` discards old contents before all replacement allocations succeed. Loading is the next error-safety task. `replaceRange` stages changes and does not expose partial mutations; separate successful edits in a compound command still require command-level atomicity.
+Internal multiline `insertText` can commit earlier chunks before a later allocation fails; production replacement uses it only on staged storage. Legacy `deleteRange` has been removed. `loadFile` now stages lines and path before publication, with allocation-failure coverage. Outer `Editor.open` status/new-file behavior remains a separate review item. `replaceRange` stages changes and does not expose partial mutations; separate successful edits in a compound command still require command-level atomicity.
 
 For a practical first implementation, stage replacement lines and required history/register storage before publishing changes; swapping staged storage is easier to reason about than fallible rollback. A full temporary buffer is acceptable initially, with its memory cost documented; optimize to affected-line staging later. Do not retain line pointers across list reallocations. Copy replacement text if it aliases mutable buffer storage. Use `errdefer` for staged allocations and owned history bytes.
 
@@ -215,4 +219,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 18 October 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 19 October 2026. This does not mean the remaining acceptance criteria are complete.

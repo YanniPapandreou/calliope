@@ -224,9 +224,11 @@ pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
     );
     defer self.alloc.free(text);
 
-    // Throw away the old contents.
-    for (self.lines.items) |*l| l.deinit(self.alloc);
-    self.lines.clearRetainingCapacity();
+    var temp_lines: std.ArrayList(Line) = .empty;
+    defer {
+        for (temp_lines.items) |*l| l.deinit(self.alloc);
+        temp_lines.deinit(self.alloc);
+    }
 
     var it = std.mem.splitScalar(u8, text, '\n');
     // splitScalar yields a trailing empty entry for a final newline;
@@ -244,14 +246,18 @@ pub fn loadFile(self: *Buffer, io: std.Io, path: []const u8) !void {
                 try l.append(self.alloc, ch);
             }
         }
-        try self.lines.append(self.alloc, l);
+        try temp_lines.append(self.alloc, l);
     }
-    if (self.lines.items.len == 0) {
-        try self.lines.append(self.alloc, .empty);
+    if (temp_lines.items.len == 0) {
+        try temp_lines.append(self.alloc, .empty);
     }
 
-    if (self.path) |p| self.alloc.free(p);
-    self.path = try self.alloc.dupe(u8, path);
+    var temp_path: ?[]const u8 = try self.alloc.dupe(u8, path);
+    defer if (temp_path) |p| self.alloc.free(p);
+
+    std.mem.swap(std.ArrayList(Line), &self.lines, &temp_lines);
+    std.mem.swap(?[]const u8, &self.path, &temp_path);
+
     self.modified = false;
 }
 
@@ -295,6 +301,49 @@ test "loading and saving preserves trailing newline positions and file contents"
         const saved = try tmp.dir.readFileAlloc(std.testing.io, "sample", std.testing.allocator, .limited(1024));
         defer std.testing.allocator.free(saved);
         try std.testing.expectEqualStrings(original, saved);
+    }
+}
+
+test "loadFile preserves text path and dirty state at every allocation failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ directory, "new-file" });
+    defer std.testing.allocator.free(file_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "new-file",
+        .data = "a\tb\r\n\tsecond\n\n",
+    });
+
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing.allocator();
+        var buf = try Buffer.init(alloc);
+        defer buf.deinit();
+        _ = try buf.insertText(.{}, "original\ndocument");
+        try buf.setPath("old-file.txt");
+        try std.testing.expect(buf.modified);
+        failing.fail_index = failing.alloc_index + offset;
+
+        if (buf.loadFile(std.testing.io, file_path)) |_| {
+            const expected_lines = [_][]const u8{ "a   b", "    second", "", "" };
+            try std.testing.expectEqual(expected_lines.len, buf.lineCount());
+            for (expected_lines, 0..) |expected, row| {
+                try std.testing.expectEqualStrings(expected, buf.line(row));
+            }
+            try std.testing.expectEqualStrings(file_path, buf.path.?);
+            try std.testing.expect(!buf.modified);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(@as(usize, 2), buf.lineCount());
+            try std.testing.expectEqualStrings("original", buf.line(0));
+            try std.testing.expectEqualStrings("document", buf.line(1));
+            try std.testing.expectEqualStrings("old-file.txt", buf.path.?);
+            try std.testing.expect(buf.modified);
+        }
     }
 }
 
