@@ -748,7 +748,7 @@ fn insertTypedText(self: *Editor, text: []const u8) !void {
         const start = self.sel.head;
         const collapsed = Pos.eql(self.sel.anchor, self.sel.head);
         const desired_cursor = Pos{ .row = start.row, .col = start.col + 1 };
-        const endpoint = try self.applyEdit(start, start, &to_insert);
+        const endpoint = (try self.applyEdit(start, start, &to_insert)).inserted_end;
         self.sel.anchor = posAfterInsertion(self.sel.anchor, start, endpoint);
         self.sel.head = desired_cursor;
         if (collapsed) {
@@ -2116,12 +2116,16 @@ test "shrinking to line bounds behaves correctly when partially selected only tw
 // Text changes and selection remapping
 // ---------------------------------------------------------------------------
 
-/// Replace the half-open range [start, end) and return the inserted endpoint.
+const EditResult = struct {
+    inserted_end: Pos,
+};
+
+/// Replace the half-open range [start, end) and return the EditResult.
 /// Leaves selection, mode, and goal_col unchanged for the caller to update.
 /// On failure, leaves the buffer unchanged.
-fn applyEdit(self: *Editor, start: Pos, end: Pos, text: []const u8) !Pos {
+fn applyEdit(self: *Editor, start: Pos, end: Pos, text: []const u8) !EditResult {
     const pos = try self.buffer.replaceRange(start, end, text);
-    return pos;
+    return .{ .inserted_end = pos };
 }
 
 test "applyEdit can replace text but leaves editor selection, mode and goal_col alone" {
@@ -2134,7 +2138,7 @@ test "applyEdit can replace text but leaves editor selection, mode and goal_col 
     editor.mode = mode;
     editor.goal_col = goal_col;
 
-    const pos = try editor.applyEdit(.{ .col = 1 }, .{ .col = 4 }, "XY");
+    const pos = (try editor.applyEdit(.{ .col = 1 }, .{ .col = 4 }, "XY")).inserted_end;
     try std.testing.expectEqual(1, editor.buffer.lineCount());
     try std.testing.expectEqualStrings("hXYo", editor.buffer.line(0));
     try std.testing.expectEqualDeep(Pos{ .col = 3 }, pos);
@@ -2146,7 +2150,7 @@ test "applyEdit can replace text but leaves editor selection, mode and goal_col 
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
-    const end = try self.applyEdit(start, start, text);
+    const end = (try self.applyEdit(start, start, text)).inserted_end;
     self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
     self.sel.head = end;
     self.goal_col = end.col;
@@ -2376,7 +2380,7 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
     for (0..count) |_| {
         to_insert.appendSliceAssumeCapacity(self.register.items);
     }
-    const end = try self.applyEdit(target, target, to_insert.items);
+    const end = (try self.applyEdit(target, target, to_insert.items)).inserted_end;
     if (self.mode == .select) {
         self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
         self.sel.head = posAfterInsertion(self.sel.head, target, end);
@@ -2474,7 +2478,7 @@ fn replaceSelectionWithRegister(self: *Editor) !void {
     const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
     const start = self.sel.min();
     const end = self.buffer.posForwardOrEnd(self.sel.max());
-    const pos = try self.applyEdit(start, end, self.register.items);
+    const pos = (try self.applyEdit(start, end, self.register.items)).inserted_end;
     self.sel.anchor = start;
     self.sel.head = self.buffer.posBackwardOrEnd(pos);
     self.mode = .normal;
@@ -2684,7 +2688,7 @@ fn openBelow(self: *Editor, count: usize) !void {
     @memset(newlines, '\n');
     const max_pos = self.sel.max();
     const start: Pos = .{ .row = max_pos.row, .col = self.buffer.lineLen(max_pos.row) };
-    const pos = try self.applyEdit(start, start, newlines);
+    const pos = (try self.applyEdit(start, start, newlines)).inserted_end;
     self.moveTo(pos, false);
     self.enterInsert();
 }
@@ -2751,7 +2755,7 @@ fn openAbove(self: *Editor, count: usize) !void {
     @memset(newlines, '\n');
     const min_pos = self.sel.min();
     const start: Pos = .{ .row = min_pos.row };
-    const pos = try self.applyEdit(start, start, newlines);
+    const pos = (try self.applyEdit(start, start, newlines)).inserted_end;
     self.moveTo(.{ .row = pos.row - count }, false);
     self.enterInsert();
 }
