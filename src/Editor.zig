@@ -191,22 +191,94 @@ pub fn deinit(self: *Editor) void {
 
 /// Load a file, or remember its path for a new buffer, and report its status.
 pub fn open(self: *Editor, path: []const u8) !void {
-    self.buffer.loadFile(self.io, path) catch |err| switch (err) {
+    var temp_buffer = try Buffer.init(self.alloc);
+    defer temp_buffer.deinit();
+
+    var temp_status: std.ArrayList(u8) = .empty;
+    defer temp_status.deinit(self.alloc);
+
+    var is_new_file = false;
+    temp_buffer.loadFile(self.io, path) catch |err| switch (err) {
         error.FileNotFound => {
             // Editing a new file: keep the empty buffer, remember the path.
-            try self.buffer.setPath(path);
-            try self.setStatus("\"{s}\" [new file]", .{path});
-            return;
+            try temp_buffer.setPath(path);
+            is_new_file = true;
         },
         else => return err,
     };
-    try self.setStatus("\"{s}\" {d} lines", .{ path, self.buffer.lineCount() });
+    if (is_new_file) {
+        try temp_status.print(self.alloc, "\"{s}\" [new file]", .{path});
+    } else {
+        try temp_status.print(self.alloc, "\"{s}\" {d} lines", .{ path, temp_buffer.lineCount() });
+    }
+
+    // swap
+    std.mem.swap(Buffer, &self.buffer, &temp_buffer);
+    std.mem.swap(std.ArrayList(u8), &self.status, &temp_status);
 }
 
 /// Replace the message line with formatted text.
 pub fn setStatus(self: *Editor, comptime fmt: []const u8, args: anytype) !void {
     self.status.clearRetainingCapacity();
     try self.status.print(self.alloc, fmt, args);
+}
+
+test "open existing file preserves buffer path and status at every allocation failure" {
+    try expectOpenAllocationFailureAtomicity(true);
+}
+
+test "open new file preserves buffer path and status at every allocation failure" {
+    try expectOpenAllocationFailureAtomicity(false);
+}
+
+fn expectOpenAllocationFailureAtomicity(existing_file: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ directory, "sample.txt" });
+    defer std.testing.allocator.free(path);
+    if (existing_file) {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample.txt", .data = "loaded\ntext" });
+    }
+    const expected_status = if (existing_file)
+        try std.fmt.allocPrint(std.testing.allocator, "\"{s}\" 2 lines", .{path})
+    else
+        try std.fmt.allocPrint(std.testing.allocator, "\"{s}\" [new file]", .{path});
+    defer std.testing.allocator.free(expected_status);
+
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+        var editor = try Editor.init(failing.allocator(), std.testing.io);
+        defer editor.deinit();
+        // Keep startup buffer semantics, but make loss of the old status observable.
+        // The absolute path makes the new message larger than this allocation.
+        editor.status = .{ .items = try failing.allocator().dupe(u8, "old"), .capacity = 3 };
+        failing.fail_index = failing.alloc_index + offset;
+
+        if (editor.open(path)) |_| {
+            try std.testing.expectEqualStrings(path, editor.buffer.path.?);
+            try std.testing.expectEqualStrings(expected_status, editor.status.items);
+            try std.testing.expect(!editor.buffer.modified);
+            if (existing_file) {
+                try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+                try std.testing.expectEqualStrings("loaded", editor.buffer.line(0));
+                try std.testing.expectEqualStrings("text", editor.buffer.line(1));
+            } else {
+                try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+                try std.testing.expectEqualStrings("", editor.buffer.line(0));
+            }
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("", editor.buffer.line(0));
+            try std.testing.expect(editor.buffer.path == null);
+            try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqualStrings("old", editor.status.items);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
