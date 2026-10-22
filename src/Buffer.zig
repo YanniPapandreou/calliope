@@ -347,6 +347,54 @@ test "loadFile preserves text path and dirty state at every allocation failure" 
     }
 }
 
+test "loadFile preserves the original text, path, and dirty state when loading a nonexistent path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ directory, "non-existent-file.txt" });
+    defer std.testing.allocator.free(file_path);
+
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "original\ndocument");
+    try buf.setPath("old-file.txt");
+    buf.modified = false;
+
+    try std.testing.expectError(error.FileNotFound, buf.loadFile(std.testing.io, file_path));
+    try std.testing.expectEqual(@as(usize, 2), buf.lineCount());
+    try std.testing.expectEqualStrings("original", buf.line(0));
+    try std.testing.expectEqualStrings("document", buf.line(1));
+    try std.testing.expectEqualStrings("old-file.txt", buf.path.?);
+    try std.testing.expect(!buf.modified);
+}
+
+test "loadFile safely reloads file when called with current path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ directory, "original-file.txt" });
+    defer std.testing.allocator.free(file_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "original-file.txt",
+        .data = "original\ndocument",
+    });
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    try buf.loadFile(std.testing.io, file_path);
+    // modified the contents
+    _ = try buf.insertText(.{ .row = 1 }, "another line");
+
+    // reload same file path
+    try buf.loadFile(std.testing.io, buf.path.?);
+    try std.testing.expectEqual(@as(usize, 2), buf.lineCount());
+    try std.testing.expectEqualStrings("original", buf.line(0));
+    try std.testing.expectEqualStrings("document", buf.line(1));
+    try std.testing.expectEqualStrings(file_path, buf.path.?);
+    try std.testing.expect(!buf.modified);
+}
+
 // ---------------------------------------------------------------------------
 // Movement
 // ---------------------------------------------------------------------------
