@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 19 October 2026.
+Updated: 22 October 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 19 October 2026 with the new loading allocation-failure test.
+- Latest `zig build test`: passed on 22 October 2026 after reviewing EditResult and all updated callers.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -34,7 +34,7 @@ Tests cover validation across rows; exact slices, empty lines and trailing newli
 
 ### Editor
 
-- Private `applyEdit(start, end, text) !Pos` delegates to `Buffer.replaceRange`; selection/mode/goal are caller-owned policy. No history or mapping object yet.
+- Private `applyEdit(start, end, text) !EditResult` delegates to `Buffer.replaceRange`; EditResult currently has only inserted_end: Pos. Selection/mode/goal are caller-owned policy. No history or mapping method yet.
 - `insertBytes` calls `applyEdit(start, start, text)`, then remaps anchor with `posAfterInsertion`, assigns head to inserted endpoint, and updates `goal_col`.
 - Direct tests protect reversed-selection insertion, multiline insertion, collapsed selection, unchanged state on allocation failure, and `applyEdit` leaving selection/mode/goal untouched. Existing keypress integration tests are retained.
 - `goal_col` remembers the desired byte column during vertical movement across short lines. Typing establishes a new goal at the resulting cursor column.
@@ -94,18 +94,23 @@ The user wrote the implementation. Explained implicit `[]u8` to `[]const u8` and
 
 Assistant added, at explicit request, `loadFile preserves text path and dirty state at every allocation failure`. A temporary real file contains `a\tb\r\n\tsecond\n\n`; expected stored lines are `"a   b"`, `"    second"`, `""`, `""`. Each failure offset gets a fresh failing allocator and Buffer initialized with `"original\ndocument"`, owned path `"old-file.txt"`, dirty state true. Failure preserves all original state; success installs the new path and clean state. Temporary-file/path setup is outside injected allocations. Existing load/save trailing-newline tests remain. Full suite passed after adding this test; no implementation changes were made while adding it.
 
-## Immediate next task: loading edge coverage, then edit results
+## Completed on 22 October: loading boundaries, Editor.open, EditResult
 
-Add two focused tests before moving on:
+- Missing-file test uses a nonexistent file inside a temporary directory and `expectError(FileNotFound, ...)`, then checks unchanged text, owned path, and clean state. The previous use of a checkout-relative filename/unreachable was corrected.
+- Borrowed-path reload test creates a real temporary file, loads it, modifies buffer text, then calls `loadFile(io, buf.path.?)`. It verifies restoration of on-disk text, path, and clean state. Filename mismatch in initial setup was fixed.
+- `Editor.open` now stages a fresh temporary Buffer and temporary status ArrayList. It attempts load on temporary storage; FileNotFound sets its path and an is_new_file flag. After catch, each branch prepares the appropriate existing message (`lines` or `[new file]`). Both branches reach shared swaps of whole Buffer and whole status list. Defers clean staged state on failure or old state on success. No fallible operation follows publication. It currently allocPrints then appends/copies; formatting directly into temporary status was suggested as optional simplification, not required.
+- Assistant added two tests at explicit request: `open existing file preserves buffer path and status at every allocation failure` and the analogous new-file test, sharing `expectOpenAllocationFailureAtomicity`. Setup matches startup: empty clean unnamed buffer and old status. Status is initialized from an exact three-byte allocation (`old`), and FailingAllocator uses resize_fail_index = 0. This is necessary because capacity growth/resizing initially let the test miss post-load status failure. Failure offsets verify original buffer/path/status; success checks expected file contents/path/message. Both tests failed against the old implementation and now pass. An intermediate early return in FileNotFound prevented swaps; fixed by the shared branch structure.
+- Opening is currently called only from startup in main. These tests do not define nonempty-document switching, selection reset, or register/history behavior. Separate setStatus callers still clear before fallible formatting; this change only stages open's status.
+- `EditResult` is now a private struct beside applyEdit with one field, inserted_end: Pos. applyEdit returns !EditResult and wraps buffer.replaceRange. Every endpoint-using caller and the direct test were updated; commands discarding results still do so. Reviewed diff and full suite pass.
+- User asked to avoid intermediate edit_result variables when only endpoint is needed: `(try self.applyEdit(start, start, text)).inserted_end` is valid. Inspect current code to see whether they adopted this simplification; it does not change semantics.
 
-- Missing-file load preserves existing text, owned path, and dirty state.
-- Reload using `buf.loadFile(io, buf.path.?)` succeeds safely: supplied path borrows the old owned path. File contents should differ from current buffer so the load is meaningful. Current implementation duplicates before swapping/freeing, but this alias case has not been tested explicitly.
+## Immediate next task: EditResult position mapping
 
-Review `Editor.open` separately: it catches FileNotFound, calls setPath, and sets a status; successful load is followed by fallible status formatting. Do not claim outer-open atomicity based only on Buffer loading tests. No change to Editor.open has been made in this stage.
+This task was proposed but not started at latest review. Add original `start` and `end` metadata to EditResult alongside inserted_end, and a method mapping an old position by composing existing posAfterDeletion then posAfterInsertion. Keep command-specific cursor placement/selection policies outside this method. It must not access invalidated line storage or allocate.
 
-After this small loading review, next architectural stage is enriching `applyEdit` results with the inserted endpoint and position mapping, keeping current command policies and tests. History remains unimplemented; do not jump into undo replay without planning owned edits, capacity reservation, transaction state, and saved-revision tracking.
+Tests should establish before/inside/at-start/at-end/after-range behavior, same-row and multiline edits, pure insertion/deletion, and empty edits. Existing insertion affinity moves a position exactly at start after inserted bytes. For replacement, compose deletion then insertion under that same explicit affinity. Do not change command callers until the mapping contract is tested. Preserve existing public behavior and failure safety.
 
-Continue user-written workflow: brief next goal, few hints initially; full code/tests only when requested.
+After mapping is stable, migrate appropriate callers incrementally, then plan owned history edits/transactions/replay/saved-revision tracking. History is still absent. Give one brief task and fewer hints unless the user asks for details or code.
 
 ## Performance decision
 
@@ -116,8 +121,8 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 ## Remaining roadmap and cautions
 
 - All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
-- Buffer loading is now failure-atomic. Next: loading boundary/alias tests and outer-open review, then richer edit results and history/transactions/revision-based dirty tracking. Command extraction/typed dispatch/configurable bindings are still incomplete.
-- `applyEdit` still returns only `!Pos`; no history, removed-byte recording, or mapping object exists. Commands use existing mapping helpers.
+- Buffer loading and startup Editor.open staging are complete with tests. Next: EditResult position mapping, then history/transactions/revision-based dirty tracking. Command extraction/typed dispatch/configurable bindings are still incomplete.
+- `applyEdit` returns !EditResult containing inserted_end only; no history, removed-byte recording, or mapping method yet. Commands still use existing mapping helpers.
 - Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
 - Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
 - Borrowed input slices must not be used after replacement frees original storage.
@@ -131,4 +136,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Buffer loading is staged and its failure-offset test passes as of 19 October 2026. Check current checkout and run tests first. Next small task is missing-file and borrowed-owned-path reload coverage, then review Editor.open separately before moving to richer edit results/history. Give the goal briefly, with more hints only if asked.
+Latest tests passed on 22 October 2026. Loading edge coverage and atomic startup Editor.open are complete. EditResult has inserted_end and callers are updated. Next: add original edit boundaries and a pure position-mapping method, test its boundary affinity, then migrate callers. Check checkout and tests before continuing; give the task briefly, with extra hints/code only on request.

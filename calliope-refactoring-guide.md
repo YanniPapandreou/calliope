@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 19 October 2026
+## Implementation progress — 22 October 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 19 October 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 22 October 2026.
 
 Implemented:
 
@@ -17,7 +17,7 @@ Implemented:
 - `Buffer.replaceRange` validates first and returns the inserted endpoint. Empty range plus empty replacement is a no-op. Successful non-no-op edits mark the buffer dirty and preserve the path.
 - Same-row replacements without newlines stage one new `Line`, then swap it into the existing row. A deferred cleanup frees staged storage on failure or the old line on success. Other replacements copy prefix/suffix, build a temporary buffer, then swap only `lines`. All fallible work precedes publication. Borrowed replacement bytes are consumed before original storage is freed.
 - Replacement tests cover insertion, deletion, replacement, newline joining, multiline replacement, whole-document deletion, path preservation, and aliased input. Failure-offset loops check text and clean-state preservation at every allocation failure for representative single-line and multiline replacements; these are not exhaustive coverage of every operation or resize/remap failure.
-- `Editor.applyEdit` currently returns `!Pos` and delegates to `buffer.replaceRange`. It does not record history, capture removed bytes, or return a mapping object. It leaves selection, mode, and `goal_col` unchanged.
+- `Editor.applyEdit` currently returns `!EditResult` containing `inserted_end: Pos` and delegates to `buffer.replaceRange`. It does not record history, capture removed bytes, or return a mapping object. It leaves selection, mode, and `goal_col` unchanged.
 - `insertBytes` now uses `applyEdit(start, start, text)`, retaining existing anchor remapping and head/goal updates. Direct tests cover reversed selections, multiline insertion, and editor-state preservation on the first allocation failure. Existing integration tests remain.
 
 - `insertTypedText` now inserts auto-pairs atomically. It inspects original neighbors, handles unpaired text through `insertBytes`, and constructs a stack `[2]u8` for a pair (the resolver only pairs single-byte input). One `applyEdit(start, start, &to_insert)` inserts both bytes. The original anchor is remapped through the full insertion; head is placed after the opener; originally collapsed selections remain collapsed between the pair. Selection and goal updates happen only after success.
@@ -36,9 +36,13 @@ Implemented:
 - `Buffer.loadFile` now stages a complete line list and an owned optional path before swapping either into the buffer. Deferred cleanup frees each staged line and its outer list on failure, or old storage after success; optional-path cleanup handles previously unnamed buffers. No fallible work follows publication. Existing parsing and clean-on-success behavior remain.
 - Loading failure-offset coverage starts from a dirty two-line document with an owned old path. A new file includes tabs, CRLF, and repeated trailing newlines. OOM preserves original text/path/dirty state; success checks expanded/trimmed lines, trailing empty lines, new path, and clean state. Existing load/save tests remain and the suite passes.
 
-Next task: **finish loading boundary coverage** with a missing-file test preserving old state and a reload test passing `buf.path.?` as the input path (borrowed from the same buffer). `Editor.open` has not been changed: review its status/new-file handling separately, without assuming Buffer atomicity makes outer operations atomic. Then introduce a richer edit result/position mapping before implementing history.
+- Loading edge tests now cover a missing file in an isolated temporary directory preserving old state, and reloading via `buf.path.?` after modifying the buffer. Both pass.
+- `Editor.open` now stages a temporary Buffer and status list. Existing-file and FileNotFound branches prepare their messages before shared whole-buffer/status swaps; failure cleans temporary state and leaves the editor unchanged. Startup-context failure-offset regression tests cover both branches. They use exactly three bytes of original status capacity and disable allocator resizing so status growth cannot evade allocation-failure injection. Broader opening into a nonempty editor is not specified/tested.
+- `EditResult` is introduced with `inserted_end: Pos`; `applyEdit` wraps Buffer's returned position and callers/tests access the field. No mapping metadata or history yet. Callers needing only the endpoint can use `(try self.applyEdit(...)).inserted_end`; callers needing future mapping should keep the full result.
 
-Remaining: loading edge tests and outer-open review; richer edit results; command dispatch/configurable bindings; undo/history, transactions and saved-revision tracking; broader failure tests. The audit establishes routing, not universal command error safety.
+Next task: **add position mapping to `EditResult`**. Store the original edit start/end alongside inserted_end, and add a method mapping an old position through deletion followed by insertion using the existing helpers. Test boundary affinity, same-row/multiline insertion/deletion/replacement, and empty edits before switching callers. Keep command-specific head/anchor policy outside the mapping method.
+
+Remaining: edit-result mapping; command dispatch/configurable bindings; undo/history, transactions and saved-revision tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
 Current foundations:
 
@@ -64,7 +68,7 @@ terminal key/text → mode-aware keybinding resolver → typed editor command
 
 **Commands** implement behavior: delete and yank, paste direction/count, entering modes, auto-pair decisions, and final selection. Start by extracting the behavior currently embedded in key handlers into methods; a typed dispatcher can follow without blocking the edit refactor.
 
-**`applyEdit`**, in the target design, validates one range, captures the removed bytes, performs replacement, records the edit when enabled, and returns its inserted endpoint plus a position mapping. The implemented first version delegates validation/replacement to Buffer and returns only `Pos`. It should not unconditionally collapse the selection or choose a mode. Commands apply their selection policy using the mapping when introduced.
+**`applyEdit`**, in the target design, validates one range, captures the removed bytes, performs replacement, records the edit when enabled, and returns its inserted endpoint plus a position mapping. The implemented first version delegates validation/replacement to Buffer and returns `EditResult` with only `inserted_end` so far. It should not unconditionally collapse the selection or choose a mode. Commands apply their selection policy using the mapping when introduced.
 
 **Buffer** owns storage, traversal, slicing, and atomic replacement. It knows nothing about terminal keys, yank registers, modes, or undo grouping. Its low-level mutators become implementation details after migration.
 
@@ -141,7 +145,7 @@ Capture these behaviors in tests before replacing helpers. Avoid a generic “ev
 - [x] Establish a passing baseline and add direct insertion behavior tests; retain keypress integration tests.
 - [x] Complete whole-project mutation audit: all user edits cross `applyEdit`; remaining storage/loading/lifecycle/test exceptions are documented above. Repeat when adding history.
 - [x] Add range validation, exact slicing, and staged atomic buffer replacement with newline/EOF contract tests and representative allocation-failure loops. Keep existing buffer methods during transition. The illustrative delete-then-insert adapter was not used in production.
-- [x] Introduce `applyEdit` without history first. Migrate `insertBytes`; Enter and Tab already feed it through `insertKey`. Current return type is `!Pos`; richer results remain planned.
+- [x] Introduce `applyEdit` without history first. Migrate `insertBytes`; Enter and Tab already feed it through `insertKey`. Current return type is `!EditResult` with inserted_end; position mapping remains planned.
 - [x] Migrate `insertTypedText` to one atomic pair insertion; test reversed selection and representative pairing allocation failures.
 - [x] Migrate `backspace` through half-open `applyEdit` ranges and test representative pair-deletion allocation failures. Retain inclusive `backspaceEnd` and convert its result before mutation.
 - [x] Migrate `deleteSelection`, preserving optional yank and selection collapse with staged register publication and allocation-failure coverage; extract change-selection behavior (`c`) into `changeSelection` and route both bindings through it.
@@ -150,7 +154,8 @@ Capture these behaviors in tests before replacing helpers. Avoid a generic “ev
 - [x] Migrate `openBelow`/`openAbove` from `splitLine` to newline insertion at line end/start, preserving counts and the different final cursor positions; multiline selection uses max/min row explicitly.
 - [x] Migrate `replaceKey` into a fallible command and propagate errors through `handleKey`. Preserve line breaks, handle EOF safely, accept printable ASCII, and use one atomic edit for the whole selection; boundary/ignored-input/failure tests are present.
 - [x] Make Buffer loading failure-atomic with staged lines/path and representative allocation-failure coverage. Loading is separate from user edits.
-- [ ] Finish loading edge tests and review `Editor.open` status/new-file policies. When history is added, successful loading clears history and establishes a baseline; saving establishes the clean revision.
+- [x] Finish loading missing-file/borrowed-path edge tests and stage `Editor.open` buffer/status changes with startup-context allocation-failure tests.
+- [ ] Add EditResult mapping and history lifecycle: successful loading clears history/establishes a baseline; saving establishes the clean revision.
 - [ ] Extract remaining key-handler behavior into commands, then route default bindings through dispatch. Test setup may still initialize buffers directly; loading and storage internals are explicit exceptions.
 - [ ] Add history once every user text mutation crosses the edit boundary. Repeat the mutation audit to catch bypasses and centralize dirty-state updates.
 
@@ -205,7 +210,7 @@ Keep this interface storage-independent. A later rope can implement validation, 
 
 Cover empty buffers (always at least one line), EOF-only selection, missing/final/repeated trailing newlines, empty middle lines, reversed and multiline selections, deleting only a newline or the entire document, insertion at EOF, empty replacement/register, large counts, and non-ASCII input. Byte columns are not display columns or grapheme indices; avoid unchecked `u8` casts of arbitrary key codepoints.
 
-Internal multiline `insertText` can commit earlier chunks before a later allocation fails; production replacement uses it only on staged storage. Legacy `deleteRange` has been removed. `loadFile` now stages lines and path before publication, with allocation-failure coverage. Outer `Editor.open` status/new-file behavior remains a separate review item. `replaceRange` stages changes and does not expose partial mutations; separate successful edits in a compound command still require command-level atomicity.
+Internal multiline `insertText` can commit earlier chunks before a later allocation fails; production replacement uses it only on staged storage. Legacy `deleteRange` has been removed. `loadFile` now stages lines and path before publication, with allocation-failure coverage. Startup `Editor.open` now stages buffer/status and has allocation-failure regression tests; broader document-switching policies remain unspecified. `replaceRange` stages changes and does not expose partial mutations; separate successful edits in a compound command still require command-level atomicity.
 
 For a practical first implementation, stage replacement lines and required history/register storage before publishing changes; swapping staged storage is easier to reason about than fallible rollback. A full temporary buffer is acceptable initially, with its memory cost documented; optimize to affected-line staging later. Do not retain line pointers across list reallocations. Copy replacement text if it aliases mutable buffer storage. Use `errdefer` for staged allocations and owned history bytes.
 
@@ -219,4 +224,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 19 October 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 22 October 2026. This does not mean the remaining acceptance criteria are complete.
