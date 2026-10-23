@@ -2279,6 +2279,58 @@ test "EditRecord.init preserves buffer state at every preparation allocation fai
     }
 }
 
+/// Value-only editor state intended for the before/after boundaries of a history
+/// transaction. Owns no memory and requires no cleanup. Text, register contents,
+/// dirty/revision state, status, and scroll position are deliberately not captured.
+const EditorSnapshot = struct {
+    /// Inclusive selection with its original anchor/head direction intact.
+    sel: Selection,
+    /// Preferred byte column for subsequent vertical movement.
+    goal_col: usize,
+    /// Captured mode; transaction policy determines which mode to capture/restore.
+    mode: Mode,
+
+    /// Copy selection, preferred column, and mode without modifying the editor.
+    fn capture(editor: *const Editor) EditorSnapshot {
+        return .{
+            .sel = editor.sel,
+            .goal_col = editor.goal_col,
+            .mode = editor.mode,
+        };
+    }
+
+    /// Restore only the captured fields, without allocation, clamping, or text edits.
+    /// The caller must first ensure the document matches this snapshot's positions
+    /// (for history replay, restore text before restoring its matching snapshot).
+    fn restore(self: *const EditorSnapshot, editor: *Editor) void {
+        editor.sel = self.sel;
+        editor.goal_col = self.goal_col;
+        editor.mode = self.mode;
+    }
+};
+
+test "EditorSnapshot can record and restore Editor state" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    const orig_sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    const orig_goal_col: usize = 1;
+    const orig_mode: Mode = .select;
+    editor.sel = orig_sel;
+    editor.goal_col = orig_goal_col;
+    editor.mode = orig_mode;
+
+    const snapshot = EditorSnapshot.capture(&editor);
+
+    editor.sel = .{ .anchor = .{ .col = 2 }, .head = .{ .col = 3 } };
+    editor.goal_col = 2;
+    editor.mode = .normal;
+
+    snapshot.restore(&editor);
+    try std.testing.expectEqualDeep(orig_sel, editor.sel);
+    try std.testing.expectEqual(orig_goal_col, editor.goal_col);
+    try std.testing.expectEqual(orig_mode, editor.mode);
+}
+
 /// Byte-position metadata for one successful half-open range replacement.
 /// Owns no text or buffer references; mapping remains usable after storage changes.
 const EditResult = struct {
