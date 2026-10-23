@@ -2116,6 +2116,57 @@ test "shrinking to line bounds behaves correctly when partially selected only tw
 // Text changes and selection remapping
 // ---------------------------------------------------------------------------
 
+/// Owned text and byte-position metadata for one edit, intended for future history.
+/// Removed bytes describe [start, old_end) before the edit; inserted bytes describe
+/// [start, inserted_end) afterward. Both slices are independent allocator-owned
+/// copies, not views into buffer storage. This record does not capture editor state
+/// or transaction grouping, and is not yet connected to recording or replay.
+/// Treat assignment as an ownership transfer: only one owner may deinitialize it.
+const EditRecord = struct {
+    /// Start boundary shared by the original and resulting document ranges.
+    start: Pos,
+    /// Exclusive endpoint of inserted bytes in the resulting document.
+    inserted_end: Pos,
+    /// Exclusive endpoint of removed bytes in the original document.
+    old_end: Pos,
+    /// Exact removed bytes, including actual newlines but no synthetic EOF newline.
+    removed: []u8,
+    /// Exact replacement bytes; empty for deletion.
+    inserted: []u8,
+
+    /// Free both owned slices using their allocating allocator. Call exactly once;
+    /// the record and any borrowed views of its bytes are invalid afterward.
+    fn deinit(self: *EditRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.removed);
+        allocator.free(self.inserted);
+        self.* = undefined;
+    }
+};
+
+test "EditRecord owns its text and releases it on cleanup" {
+    const alloc = std.testing.allocator;
+    var edit_record: EditRecord = record: {
+        const removed = try alloc.dupe(u8, "ell");
+        errdefer alloc.free(removed);
+        const inserted = try alloc.dupe(u8, "XY");
+        // Leaving this block transfers both allocations to the record. The
+        // errdefer above only handles failure while preparing the second slice.
+        break :record .{
+            .inserted_end = .{ .col = 3 },
+            .start = .{ .col = 1 },
+            .old_end = .{ .col = 4 },
+            .inserted = inserted,
+            .removed = removed,
+        };
+    };
+    defer edit_record.deinit(alloc);
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, edit_record.start);
+    try std.testing.expectEqualDeep(Pos{ .col = 4 }, edit_record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_record.inserted_end);
+    try std.testing.expectEqualStrings("XY", edit_record.inserted);
+    try std.testing.expectEqualStrings("ell", edit_record.removed);
+}
+
 /// Byte-position metadata for one successful half-open range replacement.
 /// Owns no text or buffer references; mapping remains usable after storage changes.
 const EditResult = struct {
