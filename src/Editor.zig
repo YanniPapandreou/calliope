@@ -682,8 +682,8 @@ fn backspace(self: *Editor) !void {
     const prev = self.buffer.posBackward(head) orelse return;
     const end = self.backspaceEnd(prev, head);
     const after_deleted = self.buffer.posForwardOrEnd(end);
-    _ = try self.applyEdit(prev, after_deleted, "");
-    self.sel.anchor = posAfterDeletion(self.sel.anchor, prev, after_deleted);
+    const edit_result = try self.applyEdit(prev, after_deleted, "");
+    self.sel.anchor = edit_result.mapPos(self.sel.anchor);
     self.sel.head = prev;
     self.goal_col = prev.col;
 }
@@ -748,8 +748,8 @@ fn insertTypedText(self: *Editor, text: []const u8) !void {
         const start = self.sel.head;
         const collapsed = Pos.eql(self.sel.anchor, self.sel.head);
         const desired_cursor = Pos{ .row = start.row, .col = start.col + 1 };
-        const endpoint = (try self.applyEdit(start, start, &to_insert)).inserted_end;
-        self.sel.anchor = posAfterInsertion(self.sel.anchor, start, endpoint);
+        const edit_result = try self.applyEdit(start, start, &to_insert);
+        self.sel.anchor = edit_result.mapPos(self.sel.anchor);
         self.sel.head = desired_cursor;
         if (collapsed) {
             self.sel.anchor = desired_cursor;
@@ -2339,8 +2339,9 @@ test "applyEdit can replace text but leaves editor selection, mode and goal_col 
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
-    const end = (try self.applyEdit(start, start, text)).inserted_end;
-    self.sel.anchor = posAfterInsertion(self.sel.anchor, start, end);
+    const edit_result = try self.applyEdit(start, start, text);
+    const end = edit_result.inserted_end;
+    self.sel.anchor = edit_result.mapPos(self.sel.anchor);
     self.sel.head = end;
     self.goal_col = end.col;
 }
@@ -2569,13 +2570,13 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
     for (0..count) |_| {
         to_insert.appendSliceAssumeCapacity(self.register.items);
     }
-    const end = (try self.applyEdit(target, target, to_insert.items)).inserted_end;
+    const edit_result = try self.applyEdit(target, target, to_insert.items);
     if (self.mode == .select) {
-        self.sel.anchor = posAfterInsertion(self.sel.anchor, target, end);
-        self.sel.head = posAfterInsertion(self.sel.head, target, end);
+        self.sel.anchor = edit_result.mapPos(self.sel.anchor);
+        self.sel.head = edit_result.mapPos(self.sel.head);
     } else if (self.mode == .normal) {
         self.sel.anchor = target;
-        self.sel.head = self.posLeftOnce(end);
+        self.sel.head = self.posLeftOnce(edit_result.inserted_end);
     } else {
         unreachable;
     }
