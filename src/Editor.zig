@@ -13,127 +13,21 @@ const vaxis = @import("vaxis");
 /// Owned text storage and file operations.
 const Buffer = @import("Buffer.zig");
 
-test {
-    _ = Buffer;
-}
-
 /// A row and byte-column position in the buffer.
-const Pos = Buffer.Pos;
+const Pos = @import("Pos.zig");
+
+const Mode = @import("Mode.zig").Mode;
+const Selection = @import("Selection.zig");
+const EditResult = @import("EditResult.zig");
+const EditorSnapshot = @import("EditorSnapshot.zig");
 
 /// The editor state and operations defined by this module.
 const Editor = @This();
 
-// ---------------------------------------------------------------------------
-// Modes and selections
-// ---------------------------------------------------------------------------
-
-/// Primary editing modes and temporary goto, command or replace modes.
-pub const Mode = enum {
-    /// Plain motions collapse the selection; changes act on selected text.
-    normal,
-    /// Typed text is inserted at the selection head.
-    insert,
-    /// Motions extend the selection from its anchor.
-    select,
-    /// Temporary goto mode entered from normal mode.
-    goto, // minor mode entered by pressing `g` in normal mode
-    /// Temporary goto mode that extends a select-mode range.
-    goto_extend, // minor mode entered by pressing `g` in select mode
-    /// Command-line mode entered from normal mode.
-    command, // entered with `:` in normal mode
-    /// Command-line mode entered from select mode.
-    command_extend, // entered with `:` in select mode
-    replace, // temporary replace-mode entered from normal mode when pressing `r`
-
-    /// Return the short mode label displayed in the status bar.
-    pub fn label(self: Mode) []const u8 {
-        return switch (self) {
-            .normal => "NOR",
-            .insert => "INS",
-            .select => "SEL",
-            // TODO: should goto and goto_extend be both displayed as NOR?
-            .goto => "GOTO",
-            .goto_extend => "GOTO_EXT",
-            .command => "CMD",
-            .command_extend => "CMD",
-            .replace => "REPLACE",
-        };
-    }
-};
-
-/// A helix-style selection: a range from `anchor` to `head`, both
-/// inclusive. The cursor is always drawn at `head`. When `anchor == head`
-/// the selection is a single character wide (helix has no zero-width
-/// selections).
-pub const Selection = struct {
-    /// The fixed endpoint of the inclusive selection.
-    anchor: Pos = .{},
-    /// The moving endpoint, where the cursor is drawn.
-    head: Pos = .{},
-
-    /// Collapse the selection to its current head.
-    pub fn collapse(self: *Selection) void {
-        self.anchor = self.head;
-    }
-
-    /// Return the earlier endpoint in buffer order.
-    pub fn min(self: Selection) Pos {
-        return if (Pos.lessThan(self.head, self.anchor)) self.head else self.anchor;
-    }
-
-    /// Return the later endpoint in buffer order.
-    pub fn max(self: Selection) Pos {
-        return if (Pos.lessThan(self.head, self.anchor)) self.anchor else self.head;
-    }
-
-    /// Report whether `pos` lies within the inclusive selection.
-    pub fn contains(self: Selection, pos: Pos) bool {
-        const lo = self.min();
-        const hi = self.max();
-        // lo <= pos <= hi
-        return !Pos.lessThan(pos, lo) and !Pos.lessThan(hi, pos);
-    }
-
-    /// Trim whitespace, collapsing an all-whitespace selection to its head.
-    pub fn trim(self: *Selection, buffer: *const Buffer) void {
-        const reversed = Pos.lessThan(self.head, self.anchor);
-        var lo = self.min();
-        var hi = self.max();
-
-        // advance lo while its byte is whitespace
-        while (true) {
-            const byte = buffer.byteAt(lo) orelse return;
-            if (!std.ascii.isWhitespace(byte)) break;
-
-            // All selected bytes were whitespace; keep the original head.
-            if (Pos.eql(lo, hi)) {
-                self.collapse();
-                return;
-            }
-
-            lo = buffer.posForward(lo) orelse return;
-        }
-
-        // retreat hi while its byte is whitespace
-        while (true) {
-            const byte = buffer.byteAt(hi) orelse return;
-            if (!std.ascii.isWhitespace(byte)) break;
-
-            // The leading scan stopped at a non-whitespace byte.
-            if (Pos.eql(lo, hi)) return;
-
-            hi = buffer.posBackward(hi) orelse return;
-        }
-
-        if (reversed) {
-            self.head = lo;
-            self.anchor = hi;
-        } else {
-            self.anchor = lo;
-            self.head = hi;
-        }
-    }
-};
+test {
+    _ = @import("Transaction.zig");
+    _ = Buffer;
+}
 
 // ---------------------------------------------------------------------------
 // Editor state
@@ -2116,198 +2010,23 @@ test "shrinking to line bounds behaves correctly when partially selected only tw
 // Text changes and selection remapping
 // ---------------------------------------------------------------------------
 
-/// Owned text and byte-position metadata for one edit, intended for future history.
-/// Removed bytes describe [start, old_end) before the edit; inserted bytes describe
-/// [start, inserted_end) afterward. Both slices are independent allocator-owned
-/// copies, not views into buffer storage. This record does not capture editor state
-/// or transaction grouping, and is not yet connected to recording or replay.
-/// Treat assignment as an ownership transfer: only one owner may deinitialize it.
-const EditRecord = struct {
-    /// Start boundary shared by the original and resulting document ranges.
-    start: Pos,
-    /// Exclusive endpoint of inserted bytes in the resulting document.
-    inserted_end: Pos,
-    /// Exclusive endpoint of removed bytes in the original document.
-    old_end: Pos,
-    /// Exact removed bytes, including actual newlines but no synthetic EOF newline.
-    removed: []u8,
-    /// Exact replacement bytes; empty for deletion.
-    inserted: []u8,
-
-    fn init(alloc: std.mem.Allocator, buffer: *const Buffer, start: Pos, end: Pos, replacement_text: []const u8) !EditRecord {
-        const removed = try buffer.sliceRange(start, end, alloc);
-        errdefer alloc.free(removed);
-        const inserted = try alloc.dupe(u8, replacement_text);
-        return .{
-            .start = start,
-            // we do not yet know the inserted_end so initialize to `start`
-            .inserted_end = start,
-            .old_end = end,
-            .removed = removed,
-            .inserted = inserted,
-        };
-    }
-
-    /// Free both owned slices using their allocating allocator. Call exactly once;
-    /// the record and any borrowed views of its bytes are invalid afterward.
-    fn deinit(self: *EditRecord, allocator: std.mem.Allocator) void {
-        allocator.free(self.removed);
-        allocator.free(self.inserted);
-        self.* = undefined;
-    }
-};
-
-test "EditRecord owns its text and releases it on cleanup" {
-    const alloc = std.testing.allocator;
-    var edit_record: EditRecord = record: {
-        const removed = try alloc.dupe(u8, "ell");
-        errdefer alloc.free(removed);
-        const inserted = try alloc.dupe(u8, "XY");
-        // Leaving this block transfers both allocations to the record. The
-        // errdefer above only handles failure while preparing the second slice.
-        break :record .{
-            .inserted_end = .{ .col = 3 },
-            .start = .{ .col = 1 },
-            .old_end = .{ .col = 4 },
-            .inserted = inserted,
-            .removed = removed,
-        };
+/// Copy selection, preferred column, and mode without modifying the editor.
+fn captureSnapshot(self: *const Editor) EditorSnapshot {
+    return .{
+        .sel = self.sel,
+        .goal_col = self.goal_col,
+        .mode = self.mode,
     };
-    defer edit_record.deinit(alloc);
-    try std.testing.expectEqualDeep(Pos{ .col = 1 }, edit_record.start);
-    try std.testing.expectEqualDeep(Pos{ .col = 4 }, edit_record.old_end);
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_record.inserted_end);
-    try std.testing.expectEqualStrings("XY", edit_record.inserted);
-    try std.testing.expectEqualStrings("ell", edit_record.removed);
 }
 
-test "EditRecord.init captures exact bytes and owns independent copies" {
-    const alloc = std.testing.allocator;
-    var buffer = try Buffer.init(alloc);
-    defer buffer.deinit();
-    _ = try buffer.insertText(.{}, "ab\ncd");
-    try buffer.setPath("original.txt");
-    buffer.modified = false;
-    var replacement = [_]u8{ 'X', '\n', 'Y' };
-    const start = Pos{ .col = 1 };
-    const end = Pos{ .row = 1, .col = 1 };
-    var record = try EditRecord.init(alloc, &buffer, start, end, &replacement);
-    defer record.deinit(alloc);
-
-    try std.testing.expectEqualDeep(start, record.start);
-    try std.testing.expectEqualDeep(end, record.old_end);
-    try std.testing.expectEqualDeep(start, record.inserted_end);
-    try std.testing.expectEqualStrings("b\nc", record.removed);
-    try std.testing.expectEqualStrings("X\nY", record.inserted);
-    try std.testing.expectEqualStrings("ab", buffer.line(0));
-    try std.testing.expectEqualStrings("cd", buffer.line(1));
-    try std.testing.expectEqualStrings("original.txt", buffer.path.?);
-    try std.testing.expect(!buffer.modified);
-
-    replacement[0] = 'Z';
-    _ = try buffer.replaceRange(.{}, .{ .row = 1, .col = 2 }, "changed");
-    try std.testing.expectEqualStrings("b\nc", record.removed);
-    try std.testing.expectEqualStrings("X\nY", record.inserted);
+/// Restore only the captured fields, without allocation, clamping, or text edits.
+/// The caller must first ensure the document matches this snapshot's positions
+/// (for history replay, restore text before restoring its matching snapshot).
+fn restoreSnapshot(self: *Editor, snapshot: EditorSnapshot) void {
+    self.sel = snapshot.sel;
+    self.goal_col = snapshot.goal_col;
+    self.mode = snapshot.mode;
 }
-
-test "EditRecord.init captures whole document without synthetic EOF newline" {
-    const alloc = std.testing.allocator;
-    for ([_][]const u8{ "ab\ncd", "ab\n\n", "" }) |original| {
-        var buffer = try Buffer.init(alloc);
-        defer buffer.deinit();
-        _ = try buffer.insertText(.{}, original);
-        const last_row = buffer.lineCount() - 1;
-        const eof = Pos{ .row = last_row, .col = buffer.lineLen(last_row) };
-        var empty: [0]u8 = .{};
-        var record = try EditRecord.init(alloc, &buffer, .{}, eof, &empty);
-        defer record.deinit(alloc);
-        try std.testing.expectEqualStrings(original, record.removed);
-        try std.testing.expectEqualStrings("", record.inserted);
-        try std.testing.expectEqualDeep(eof, record.old_end);
-        try std.testing.expectEqualDeep(Pos{}, record.inserted_end);
-    }
-}
-
-test "EditRecord.init accepts insertion at EOF and rejects invalid ranges" {
-    const alloc = std.testing.allocator;
-    var buffer = try Buffer.init(alloc);
-    defer buffer.deinit();
-    _ = try buffer.insertText(.{}, "hello");
-    buffer.modified = false;
-    var replacement = [_]u8{'!'};
-    const eof = Pos{ .col = 5 };
-    var record = try EditRecord.init(alloc, &buffer, eof, eof, &replacement);
-    defer record.deinit(alloc);
-    try std.testing.expectEqualStrings("", record.removed);
-    try std.testing.expectEqualStrings("!", record.inserted);
-    try std.testing.expectEqualDeep(eof, record.inserted_end);
-    try std.testing.expectError(error.InvalidRange, EditRecord.init(alloc, &buffer, .{ .col = 4 }, .{ .col = 1 }, &replacement));
-    try std.testing.expectError(error.InvalidRange, EditRecord.init(alloc, &buffer, .{}, .{ .col = 6 }, &replacement));
-    try std.testing.expectEqualStrings("hello", buffer.line(0));
-    try std.testing.expect(!buffer.modified);
-}
-
-test "EditRecord.init preserves buffer state at every preparation allocation failure" {
-    var buffer = try Buffer.init(std.testing.allocator);
-    defer buffer.deinit();
-    _ = try buffer.insertText(.{}, "ab\ncd");
-    try buffer.setPath("original.txt");
-    buffer.modified = false;
-    var replacement = [_]u8{ 'X', '\n', 'Y' };
-    const start = Pos{ .col = 1 };
-    const end = Pos{ .row = 1, .col = 1 };
-    var offset: usize = 0;
-    while (true) : (offset += 1) {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-        const alloc = failing.allocator();
-        failing.fail_index = offset;
-        const prepared = EditRecord.init(alloc, &buffer, start, end, &replacement);
-        try std.testing.expectEqual(@as(usize, 2), buffer.lineCount());
-        try std.testing.expectEqualStrings("ab", buffer.line(0));
-        try std.testing.expectEqualStrings("cd", buffer.line(1));
-        try std.testing.expectEqualStrings("original.txt", buffer.path.?);
-        try std.testing.expect(!buffer.modified);
-        if (prepared) |value| {
-            var record = value;
-            record.deinit(alloc);
-            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-            break;
-        } else |err| {
-            if (err != error.OutOfMemory) return err;
-            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-        }
-    }
-}
-
-/// Value-only editor state intended for the before/after boundaries of a history
-/// transaction. Owns no memory and requires no cleanup. Text, register contents,
-/// dirty/revision state, status, and scroll position are deliberately not captured.
-const EditorSnapshot = struct {
-    /// Inclusive selection with its original anchor/head direction intact.
-    sel: Selection,
-    /// Preferred byte column for subsequent vertical movement.
-    goal_col: usize,
-    /// Captured mode; transaction policy determines which mode to capture/restore.
-    mode: Mode,
-
-    /// Copy selection, preferred column, and mode without modifying the editor.
-    fn capture(editor: *const Editor) EditorSnapshot {
-        return .{
-            .sel = editor.sel,
-            .goal_col = editor.goal_col,
-            .mode = editor.mode,
-        };
-    }
-
-    /// Restore only the captured fields, without allocation, clamping, or text edits.
-    /// The caller must first ensure the document matches this snapshot's positions
-    /// (for history replay, restore text before restoring its matching snapshot).
-    fn restore(self: *const EditorSnapshot, editor: *Editor) void {
-        editor.sel = self.sel;
-        editor.goal_col = self.goal_col;
-        editor.mode = self.mode;
-    }
-};
 
 test "EditorSnapshot can record and restore Editor state" {
     var editor = try initTestEditor("hello");
@@ -2319,264 +2038,16 @@ test "EditorSnapshot can record and restore Editor state" {
     editor.goal_col = orig_goal_col;
     editor.mode = orig_mode;
 
-    const snapshot = EditorSnapshot.capture(&editor);
+    const snapshot = editor.captureSnapshot();
 
     editor.sel = .{ .anchor = .{ .col = 2 }, .head = .{ .col = 3 } };
     editor.goal_col = 2;
     editor.mode = .normal;
 
-    snapshot.restore(&editor);
+    editor.restoreSnapshot(snapshot);
     try std.testing.expectEqualDeep(orig_sel, editor.sel);
     try std.testing.expectEqual(orig_goal_col, editor.goal_col);
     try std.testing.expectEqual(orig_mode, editor.mode);
-}
-
-/// Owned edits and editor snapshots intended to form one undo/redo step.
-/// Records are stored in application order; each record's original coordinates
-/// refer to the document after all preceding records have been applied.
-/// Future undo must reverse this order; redo must use the original order.
-/// This is an ownership container only: recording, atomic replay, and grouping
-/// are not implemented here. Assignment transfers ownership by convention;
-/// copied values must not independently deinitialize the same records.
-const Transaction = struct {
-    /// Owns the list allocation and every record's removed/inserted byte slices.
-    edit_records: std.ArrayList(EditRecord) = .empty,
-    /// State to restore after undo has restored the pre-transaction text.
-    before: EditorSnapshot,
-    /// State to restore after redo has restored the post-transaction text.
-    after: EditorSnapshot,
-
-    /// Release every record, then the outer list, using their allocating allocator.
-    /// Snapshots own no memory. Call exactly once; the transaction is invalid afterward.
-    fn deinit(self: *Transaction, alloc: std.mem.Allocator) void {
-        for (self.edit_records.items) |*record| record.deinit(alloc);
-        self.edit_records.deinit(alloc);
-        self.* = undefined;
-    }
-};
-
-test "Transaction owns ordered edit records and before after snapshots" {
-    const alloc = std.testing.allocator;
-    var editor = try initTestEditor("hello");
-    defer editor.deinit();
-    editor.sel = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
-    editor.goal_col = 1;
-    editor.mode = .select;
-    const before = EditorSnapshot.capture(&editor);
-    var transaction: Transaction = .{ .before = before, .after = before };
-    defer transaction.deinit(alloc);
-    // Reserve first so transferring each prepared record cannot fail or leave
-    // its owned slices without an owner.
-    try transaction.edit_records.ensureTotalCapacity(alloc, 2);
-
-    const first_start = Pos{ .col = 1 };
-    const first_end = Pos{ .col = 4 };
-    const first = try EditRecord.init(alloc, &editor.buffer, first_start, first_end, "XY");
-    transaction.edit_records.appendAssumeCapacity(first);
-    transaction.edit_records.items[0].inserted_end = try editor.buffer.replaceRange(first_start, first_end, "XY");
-
-    const second_start = Pos{ .col = 4 };
-    const second = try EditRecord.init(alloc, &editor.buffer, second_start, second_start, "!");
-    transaction.edit_records.appendAssumeCapacity(second);
-    transaction.edit_records.items[1].inserted_end = try editor.buffer.replaceRange(second_start, second_start, "!");
-    editor.sel = .{ .anchor = .{ .col = 4 }, .head = .{ .col = 4 } };
-    editor.goal_col = 4;
-    editor.mode = .normal;
-    transaction.after = EditorSnapshot.capture(&editor);
-
-    try std.testing.expectEqual(@as(usize, 2), transaction.edit_records.items.len);
-    const recorded_first = transaction.edit_records.items[0];
-    try std.testing.expectEqualStrings("ell", recorded_first.removed);
-    try std.testing.expectEqualStrings("XY", recorded_first.inserted);
-    try std.testing.expectEqualDeep(first_start, recorded_first.start);
-    try std.testing.expectEqualDeep(first_end, recorded_first.old_end);
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, recorded_first.inserted_end);
-    const recorded_second = transaction.edit_records.items[1];
-    try std.testing.expectEqualStrings("", recorded_second.removed);
-    try std.testing.expectEqualStrings("!", recorded_second.inserted);
-    try std.testing.expectEqualDeep(second_start, recorded_second.start);
-    try std.testing.expectEqualDeep(second_start, recorded_second.old_end);
-    try std.testing.expectEqualDeep(Pos{ .col = 5 }, recorded_second.inserted_end);
-    try std.testing.expectEqualStrings("hXYo!", editor.buffer.line(0));
-    try std.testing.expectEqualDeep(before, transaction.before);
-    try std.testing.expectEqualDeep(EditorSnapshot{
-        .sel = .{ .anchor = .{ .col = 4 }, .head = .{ .col = 4 } },
-        .goal_col = 4,
-        .mode = .normal,
-    }, transaction.after);
-    // The testing allocator detects leaks if Transaction.deinit fails to free
-    // either record's byte slices or the outer list storage.
-}
-
-/// Byte-position metadata for one successful half-open range replacement.
-/// Owns no text or buffer references; mapping remains usable after storage changes.
-const EditResult = struct {
-    /// Exclusive endpoint of inserted bytes in the resulting document.
-    /// Equals start for deletion or an empty edit; not necessarily the desired cursor.
-    inserted_end: Pos,
-    /// Start boundary shared by the old and new ranges.
-    start: Pos,
-    /// Exclusive endpoint in the original document. Equal to start for insertion.
-    old_end: Pos,
-
-    /// Map a valid pre-edit byte position through deletion, then insertion.
-    /// Positions before start remain fixed. Removed positions collapse to start,
-    /// then move to inserted_end, as does a position exactly at the insertion boundary.
-    /// Surviving suffix positions retain their offset from the old endpoint.
-    /// This fixed affinity follows inserted text; commands choose cursor/selection
-    /// policy separately. No allocation, buffer access, or position validation occurs.
-    fn mapPos(self: *const EditResult, pos: Pos) Pos {
-        return posAfterInsertion(posAfterDeletion(pos, self.start, self.old_end), self.start, self.inserted_end);
-    }
-};
-
-test "EditResult.mapPos maps positions through same-line replacement" {
-    // replacing 'ell' in 'hello' with 'XY'
-    // before
-    // -------------
-    // h e l l o
-    // 0 1 2 3 4
-    // -------------
-    // after
-    // h X Y o
-    // 0 1 2 3
-    const edit_result: EditResult = .{
-        .inserted_end = .{ .col = 3 },
-        .start = .{ .col = 1 },
-        .old_end = .{ .col = 4 },
-    };
-    try std.testing.expectEqualDeep(Pos{}, edit_result.mapPos(.{}));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 1 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 2 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 3 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 4 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 4 }, edit_result.mapPos(.{ .col = 5 }));
-}
-
-test "EditResult.mapPos maps positions through pure insertion edit" {
-    // inserting 2 characters before cursor at col 1
-    // before
-    // -------------
-    // a b c d e
-    // 0 1 2 3 4
-    // -------------
-    // after
-    // a X X b c d e
-    // 0 1 2 3 4 5 6
-    const edit_result: EditResult = .{
-        .inserted_end = .{ .col = 3 },
-        .start = .{ .col = 1 },
-        .old_end = .{ .col = 1 },
-    };
-    try std.testing.expectEqualDeep(Pos{}, edit_result.mapPos(.{}));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 1 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 4 }, edit_result.mapPos(.{ .col = 2 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 5 }, edit_result.mapPos(.{ .col = 3 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 6 }, edit_result.mapPos(.{ .col = 4 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 7 }, edit_result.mapPos(.{ .col = 5 }));
-}
-
-test "EditResult.mapPos maps positions through pure deletion edit" {
-    // Delete [2,4), the bytes "cd", from "abcde".
-    // before
-    // -------------
-    // a b c d e
-    // 0 1 2 3 4
-    // -------------
-    // after
-    // a b e
-    // 0 1 2
-    const edit_result: EditResult = .{
-        .inserted_end = .{ .col = 2 },
-        .start = .{ .col = 2 },
-        .old_end = .{ .col = 4 },
-    };
-    try std.testing.expectEqualDeep(Pos{}, edit_result.mapPos(.{}));
-    try std.testing.expectEqualDeep(Pos{ .col = 1 }, edit_result.mapPos(.{ .col = 1 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 2 }, edit_result.mapPos(.{ .col = 2 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 2 }, edit_result.mapPos(.{ .col = 3 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 2 }, edit_result.mapPos(.{ .col = 4 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 5 }));
-}
-
-test "EditResult.mapPos maps positions through an empty (no-op) edit" {
-    // Empty insertion at document start leaves every position unchanged.
-    const edit_result: EditResult = .{
-        .inserted_end = .{},
-        .start = .{},
-        .old_end = .{},
-    };
-    try std.testing.expectEqualDeep(Pos{}, edit_result.mapPos(.{}));
-    try std.testing.expectEqualDeep(Pos{ .col = 1 }, edit_result.mapPos(.{ .col = 1 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 2 }, edit_result.mapPos(.{ .col = 2 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 3 }, edit_result.mapPos(.{ .col = 3 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 4 }, edit_result.mapPos(.{ .col = 4 }));
-    try std.testing.expectEqualDeep(Pos{ .col = 5 }, edit_result.mapPos(.{ .col = 5 }));
-}
-
-test "EditResult.mapPos maps positions through multiline insertion" {
-    // insert "X\nY" at (0, 1) in "abc"
-    // before
-    // -------------
-    //        a b c
-    // col 0: 0 1 2
-    // -------------
-    // after
-    //        a X
-    //        Y b c
-    // col 0: 0 1
-    // col 1: 0 1 2
-    const edit_result: EditResult = .{
-        .inserted_end = .{ .row = 1, .col = 1 },
-        .start = .{ .col = 1 },
-        .old_end = .{ .col = 1 },
-    };
-    try std.testing.expectEqualDeep(Pos{}, edit_result.mapPos(.{}));
-    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 1 }, edit_result.mapPos(.{ .col = 1 }));
-    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 2 }, edit_result.mapPos(.{ .col = 2 }));
-    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 3 }, edit_result.mapPos(.{ .col = 3 }));
-}
-
-test "EditResult.mapPos maps multiline replacement boundaries and surviving suffix" {
-    // "ab\ncd\nef\ngh" -> "aX\nYZf\ngh": replace [(0,1),(2,1)) with "X\nYZ".
-    const result: EditResult = .{
-        .start = .{ .col = 1 },
-        .old_end = .{ .row = 2, .col = 1 },
-        .inserted_end = .{ .row = 1, .col = 2 },
-    };
-    const old = [_]Pos{ .{}, .{ .col = 1 }, .{ .row = 1, .col = 1 }, .{ .row = 2 }, .{ .row = 2, .col = 1 }, .{ .row = 2, .col = 2 }, .{ .row = 3, .col = 1 }, .{ .row = 3, .col = 2 } };
-    const expected = [_]Pos{ .{}, .{ .row = 1, .col = 2 }, .{ .row = 1, .col = 2 }, .{ .row = 1, .col = 2 }, .{ .row = 1, .col = 2 }, .{ .row = 1, .col = 3 }, .{ .row = 2, .col = 1 }, .{ .row = 2, .col = 2 } };
-    for (old, expected) |before, after| try std.testing.expectEqualDeep(after, result.mapPos(before));
-}
-
-test "EditResult.mapPos maps newline deletion and later rows" {
-    // "ab\ncd\nef" -> "abcd\nef": remove only the first newline.
-    const result: EditResult = .{
-        .start = .{ .col = 2 },
-        .old_end = .{ .row = 1 },
-        .inserted_end = .{ .col = 2 },
-    };
-    const old = [_]Pos{ .{ .col = 1 }, .{ .col = 2 }, .{ .row = 1 }, .{ .row = 1, .col = 1 }, .{ .row = 1, .col = 2 }, .{ .row = 2, .col = 2 } };
-    const expected = [_]Pos{ .{ .col = 1 }, .{ .col = 2 }, .{ .col = 2 }, .{ .col = 3 }, .{ .col = 4 }, .{ .row = 1, .col = 2 } };
-    for (old, expected) |before, after| try std.testing.expectEqualDeep(after, result.mapPos(before));
-}
-
-test "EditResult.mapPos preserves positions around a nonorigin empty edit" {
-    const boundary = Pos{ .row = 1, .col = 2 };
-    const result: EditResult = .{ .start = boundary, .old_end = boundary, .inserted_end = boundary };
-    const positions = [_]Pos{ .{}, .{ .row = 1, .col = 1 }, boundary, .{ .row = 1, .col = 4 }, .{ .row = 2, .col = 3 } };
-    for (positions) |pos| try std.testing.expectEqualDeep(pos, result.mapPos(pos));
-}
-
-test "EditResult.mapPos maps EOF insertion and whole document deletion" {
-    // Append "X\nY" to "abc"; the old EOF follows the inserted bytes.
-    const insertion: EditResult = .{ .start = .{ .col = 3 }, .old_end = .{ .col = 3 }, .inserted_end = .{ .row = 1, .col = 1 } };
-    try std.testing.expectEqualDeep(Pos{ .col = 2 }, insertion.mapPos(.{ .col = 2 }));
-    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 1 }, insertion.mapPos(.{ .col = 3 }));
-    // Delete all of "ab\ncd", including its old EOF boundary in the mapping.
-    const deletion: EditResult = .{ .start = .{}, .old_end = .{ .row = 1, .col = 2 }, .inserted_end = .{} };
-    const positions = [_]Pos{ .{}, .{ .col = 1 }, .{ .col = 2 }, .{ .row = 1 }, .{ .row = 1, .col = 2 } };
-    for (positions) |pos| try std.testing.expectEqualDeep(Pos{}, deletion.mapPos(pos));
 }
 
 test "applyEdit returns metadata that maps positions in the resulting document" {
@@ -2793,30 +2264,8 @@ test "deleteSelection preserves editor and register state at every allocation fa
     }
 }
 
-/// Map a pre-insertion position through text inserted at `start`, where `end`
-/// is the position just after the inserted text (as returned by insertText).
-/// Positions before `start` stay unchanged; `start` itself maps to `end`.
-/// Positions at or after `start` shift by the number of inserted rows. Those
-/// on the original insertion row keep their byte offset from `start`, now
-/// measured from `end`; positions on later rows keep their original column.
-fn posAfterInsertion(pos: Pos, start: Pos, end: Pos) Pos {
-    if (Pos.lessThan(pos, start)) return pos;
-    return .{
-        .row = pos.row + end.row - start.row,
-        .col = if (pos.row == start.row) end.col + pos.col - start.col else pos.col,
-    };
-}
-
-/// Map a position through deletion of the half-open range [start, end).
-fn posAfterDeletion(pos: Pos, start: Pos, end: Pos) Pos {
-    if (Pos.lessThan(pos, start)) return pos;
-    if (Pos.lessThan(pos, end)) return start;
-    return .{
-        .row = pos.row - (end.row - start.row),
-        .col = if (pos.row == end.row) start.col + pos.col - end.col else pos.col,
-    };
-}
-
+/// Yank and delete the inclusive selection, collapse to its start, and enter insert mode.
+/// On failure, preserves text, register, selection, goal column, and mode.
 fn changeSelection(self: *Editor) !void {
     try self.deleteSelection(true);
     self.enterInsert();

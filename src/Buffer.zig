@@ -12,32 +12,14 @@
 /// Standard library collections, allocation, and file I/O.
 const std = @import("std");
 
+const Pos = @import("Pos.zig");
+
 /// The text buffer state and operations defined by this module.
 const Buffer = @This();
 
 // ---------------------------------------------------------------------------
-// Positions and line storage
+// Line storage
 // ---------------------------------------------------------------------------
-
-/// A position in the buffer. `col` may be equal to the line length, in
-/// which case it addresses the implicit newline at the end of the line.
-pub const Pos = struct {
-    /// Zero-based line index.
-    row: usize = 0,
-    /// Zero-based byte column, including the implicit newline position.
-    col: usize = 0,
-
-    /// Compare positions in buffer order, first by row and then by column.
-    pub fn lessThan(a: Pos, b: Pos) bool {
-        if (a.row != b.row) return a.row < b.row;
-        return a.col < b.col;
-    }
-
-    /// Report whether both row and column are equal.
-    pub fn eql(a: Pos, b: Pos) bool {
-        return a.row == b.row and a.col == b.col;
-    }
-};
 
 /// A growable byte array containing one line without its implicit newline.
 pub const Line = std.ArrayList(u8);
