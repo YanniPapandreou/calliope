@@ -1,3 +1,9 @@
+//! Terminal rendering for the editor: text, selection highlights, line numbers,
+//! status/messages, and cursor placement. Drawing adjusts the editor's scroll
+//! offsets to keep the cursor visible; document and selection state are read-only.
+//! Text rendering currently treats each byte as one cell and displays non-ASCII
+//! bytes as question marks.
+
 // ---------------------------------------------------------------------------
 // Imports and module aliases
 // ---------------------------------------------------------------------------
