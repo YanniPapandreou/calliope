@@ -1,0 +1,146 @@
+//! Byte-oriented movement calculations over a read-only buffer. Helpers return
+//! positions without changing editor selection, mode, goal column, or status.
+//! Callers provide valid starting positions; horizontal counts must be positive.
+
+// ---------------------------------------------------------------------------
+// Imports and module aliases
+// ---------------------------------------------------------------------------
+
+const std = @import("std");
+const Pos = @import("Pos.zig");
+const Buffer = @import("Buffer.zig");
+const Selection = @import("Selection.zig");
+
+/// Step left by one byte or across a line boundary, stopping at buffer start.
+fn posLeftOnce(buffer: *const Buffer, pos: Pos) Pos {
+    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
+    if (pos.row > 0) return .{ .row = pos.row - 1, .col = buffer.lineLen(pos.row - 1) };
+    return pos;
+}
+
+/// Step left `count` times, stopping at buffer start.
+pub fn posLeft(buffer: *const Buffer, pos: Pos, count: usize) Pos {
+    std.debug.assert(count > 0);
+    var new_pos: Pos = pos;
+    for (0..count) |_| new_pos = posLeftOnce(buffer, new_pos);
+    return new_pos;
+}
+
+/// Step right by one byte or across a line boundary, stopping at buffer end.
+fn posRightOnce(buffer: *const Buffer, pos: Pos) Pos {
+    if (pos.col < buffer.lineLen(pos.row)) {
+        return .{ .row = pos.row, .col = pos.col + 1 };
+    }
+    if (pos.row + 1 < buffer.lineCount()) {
+        return .{ .row = pos.row + 1, .col = 0 };
+    }
+    return pos;
+}
+
+/// Step right `count` times, stopping at buffer end.
+pub fn posRight(buffer: *const Buffer, pos: Pos, count: usize) Pos {
+    std.debug.assert(count > 0);
+    var new_pos: Pos = pos;
+    for (0..count) |_| new_pos = posRightOnce(buffer, new_pos);
+    return new_pos;
+}
+
+/// Calculate a vertical target by adding delta rows and clamping to existing rows.
+/// The returned column is the requested goal_col, which may exceed the target
+/// line length; the caller must clamp it before use as a valid buffer position.
+/// Does not change the stored goal, allowing vertical movement through short lines
+/// to retain its preferred column. Row conversion/addition must fit in isize.
+pub fn posVertical(buffer: *const Buffer, from: Pos, delta: isize, goal_col: usize) Pos {
+    const row_i: isize = @as(isize, @intCast(from.row)) + delta;
+    const last: isize = @intCast(buffer.lineCount() - 1);
+    const row: usize = @intCast(std.math.clamp(row_i, 0, last));
+    return .{ .row = row, .col = goal_col };
+}
+
+/// Byte categories used to identify word-motion boundaries.
+const CharClass = enum {
+    /// A literal space or an implicit newline when classified by `classAt`.
+    space,
+    /// An ASCII alphanumeric byte or underscore.
+    word,
+    /// Any other byte.
+    punct,
+};
+
+/// Choose how word motions group letters and punctuation.
+/// Both kinds retain the same selection, count, and newline handling.
+pub const WordKind = enum {
+    /// Lowercase `w/e/b`: separate ASCII word bytes from punctuation.
+    short,
+    /// Uppercase `W/E/B`: group word bytes and punctuation into one run.
+    long,
+};
+
+/// Classify a space, ASCII word byte, or punctuation byte.
+fn classify(ch: u8) CharClass {
+    if (ch == ' ') return .space;
+    if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
+    return .punct;
+}
+
+/// The class of the character at `pos`, treating the implicit newline as
+/// whitespace.
+fn classAt(buffer: *const Buffer, pos: Pos) CharClass {
+    const l = buffer.line(pos.row);
+    if (pos.col >= l.len) return .space;
+    return classify(l[pos.col]);
+}
+
+/// Report whether a position is at its line's implicit newline.
+fn isNewline(buffer: *const Buffer, pos: Pos) bool {
+    return pos.col == buffer.lineLen(pos.row);
+}
+
+/// Report a word boundary between positions, normally adjacent in a motion.
+/// Short words split at any class change; long words split only when entering
+/// or leaving the space class. For example, `o -> .` in `foo.bar` is a short-word
+/// boundary but not a long-word boundary.
+/// Entering or leaving a newline is a boundary for both kinds, even next to
+/// indentation spaces. Motion loops decide which boundaries end a selection.
+fn wordBoundary(buffer: *const Buffer, a: Pos, b: Pos, kind: WordKind) bool {
+    if (isNewline(buffer, a) != isNewline(buffer, b)) return true;
+
+    const ca = classAt(buffer, a);
+    const cb = classAt(buffer, b);
+
+    return switch (kind) {
+        .short => ca != cb,
+        .long => (ca == .space) != (cb == .space),
+    };
+}
+
+pub fn selWordForward(buffer: *const Buffer, current: Selection, extend: bool, kind: WordKind) ?Selection {
+    var previous = current.head;
+    var next = buffer.posForward(previous) orelse return null;
+    var anchor = if (extend) current.anchor else previous;
+
+    // Helix skips initial newlines and starts a fresh selection on the
+    // following line. Indentation is a separate step before its first word.
+    while (next.col == buffer.lineLen(next.row)) {
+        previous = next;
+        next = buffer.posForward(next) orelse return null;
+        if (!extend) anchor = next;
+    }
+    if (previous.col == buffer.lineLen(previous.row) and !extend) anchor = next;
+
+    const start = next;
+    while (true) {
+        const boundary = wordBoundary(buffer, previous, next, kind) and
+            (next.col == buffer.lineLen(next.row) or classAt(buffer, next) != .space);
+        if (boundary) {
+            if (Pos.eql(next, start)) {
+                if (!extend) anchor = next;
+            } else {
+                break;
+            }
+        }
+        previous = next;
+        next = buffer.posForward(next) orelse break;
+    }
+    return .{ .anchor = anchor, .head = previous };
+}

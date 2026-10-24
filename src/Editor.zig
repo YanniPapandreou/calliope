@@ -22,6 +22,7 @@ const EditResult = @import("EditResult.zig");
 const EditorSnapshot = @import("EditorSnapshot.zig");
 const EditorView = @import("EditorView.zig");
 const AutoPair = @import("AutoPair.zig");
+const Motions = @import("Motions.zig");
 
 /// The editor state and operations defined by this module.
 const Editor = @This();
@@ -200,10 +201,10 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     // Movement: plain motions collapse the selection to the cursor.
     if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
         const count = try self.parseCount();
-        self.moveTo(self.posLeft(self.sel.head, count), false);
+        self.moveTo(Motions.posLeft(&self.buffer, self.sel.head, count), false);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         const count = try self.parseCount();
-        self.moveTo(self.posRight(self.sel.head, count), false);
+        self.moveTo(Motions.posRight(&self.buffer, self.sel.head, count), false);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
         const count = try self.parseCount();
         self.moveVertical(@intCast(count), false);
@@ -328,10 +329,10 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     // motions which extend selections
     else if (key.matchesAny(&.{ 'h', vaxis.Key.left }, .{})) {
         const count = try self.parseCount();
-        self.moveTo(self.posLeft(self.sel.head, count), true);
+        self.moveTo(Motions.posLeft(&self.buffer, self.sel.head, count), true);
     } else if (key.matchesAny(&.{ 'l', vaxis.Key.right }, .{})) {
         const count = try self.parseCount();
-        self.moveTo(self.posRight(self.sel.head, count), true);
+        self.moveTo(Motions.posRight(&self.buffer, self.sel.head, count), true);
     } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
         const count = try self.parseCount();
         self.moveVertical(@intCast(count), true);
@@ -517,8 +518,8 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
         try self.insertBytes("    ");
     } else if (key.matchesAny(&.{ vaxis.Key.left, vaxis.Key.right, vaxis.Key.up, vaxis.Key.down }, .{})) {
         switch (key.codepoint) {
-            vaxis.Key.left => self.moveTo(self.posLeft(self.sel.head, 1), false),
-            vaxis.Key.right => self.moveTo(self.posRight(self.sel.head, 1), false),
+            vaxis.Key.left => self.moveTo(Motions.posLeft(&self.buffer, self.sel.head, 1), false),
+            vaxis.Key.right => self.moveTo(Motions.posRight(&self.buffer, self.sel.head, 1), false),
             vaxis.Key.up => self.moveVertical(-1, false),
             vaxis.Key.down => self.moveVertical(1, false),
             else => unreachable,
@@ -1234,40 +1235,6 @@ test "motions dismiss status while ignored startup keys preserve it" {
     }
 }
 
-/// Step left by one byte or across a line boundary, stopping at buffer start.
-fn posLeftOnce(self: *Editor, pos: Pos) Pos {
-    if (pos.col > 0) return .{ .row = pos.row, .col = pos.col - 1 };
-    if (pos.row > 0) return .{ .row = pos.row - 1, .col = self.buffer.lineLen(pos.row - 1) };
-    return pos;
-}
-
-/// Step left `count` times, stopping at buffer start.
-fn posLeft(self: *Editor, pos: Pos, count: usize) Pos {
-    std.debug.assert(count > 0);
-    var new_pos: Pos = pos;
-    for (0..count) |_| new_pos = self.posLeftOnce(new_pos);
-    return new_pos;
-}
-
-/// Step right by one byte or across a line boundary, stopping at buffer end.
-fn posRightOnce(self: *Editor, pos: Pos) Pos {
-    if (pos.col < self.buffer.lineLen(pos.row)) {
-        return .{ .row = pos.row, .col = pos.col + 1 };
-    }
-    if (pos.row + 1 < self.buffer.lineCount()) {
-        return .{ .row = pos.row + 1, .col = 0 };
-    }
-    return pos;
-}
-
-/// Step right `count` times, stopping at buffer end.
-fn posRight(self: *Editor, pos: Pos, count: usize) Pos {
-    std.debug.assert(count > 0);
-    var new_pos: Pos = pos;
-    for (0..count) |_| new_pos = self.posRightOnce(new_pos);
-    return new_pos;
-}
-
 test "right motion reaches trailing empty line and stops at EOF" {
     for ([_][]const u8{ "}", "}\n", "" }) |text| {
         var editor: Editor = .{
@@ -1292,12 +1259,8 @@ test "right motion reaches trailing empty line and stops at EOF" {
 
 /// Move by a signed row offset while retaining the desired column.
 fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
-    const head = self.sel.head;
-    const row_i: isize = @as(isize, @intCast(head.row)) + delta;
-    const last: isize = @intCast(self.buffer.lineCount() - 1);
-    const row: usize = @intCast(std.math.clamp(row_i, 0, last));
     const goal = self.goal_col;
-    self.moveTo(.{ .row = row, .col = goal }, extend);
+    self.moveTo(Motions.posVertical(&self.buffer, self.sel.head, delta, goal), extend);
     // moveTo clamps the column; remember the column we aimed for.
     self.goal_col = goal;
 }
@@ -1334,99 +1297,17 @@ fn firstNonBlank(self: *Editor, row: usize) usize {
 // Word motions
 // ---------------------------------------------------------------------------
 
-/// Byte categories used to identify word-motion boundaries.
-const CharClass = enum {
-    /// A literal space or an implicit newline when classified by `classAt`.
-    space,
-    /// An ASCII alphanumeric byte or underscore.
-    word,
-    /// Any other byte.
-    punct,
-};
-
-/// Choose how word motions group letters and punctuation.
-/// Both kinds retain the same selection, count, and newline handling.
-const WordKind = enum {
-    /// Lowercase `w/e/b`: separate ASCII word bytes from punctuation.
-    short,
-    /// Uppercase `W/E/B`: group word bytes and punctuation into one run.
-    long,
-};
-
-/// Classify a space, ASCII word byte, or punctuation byte.
-fn classify(ch: u8) CharClass {
-    if (ch == ' ') return .space;
-    if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
-    return .punct;
-}
-
-/// The class of the character at `pos`, treating the implicit newline as
-/// whitespace.
-fn classAt(self: *Editor, pos: Pos) CharClass {
-    const l = self.buffer.line(pos.row);
-    if (pos.col >= l.len) return .space;
-    return classify(l[pos.col]);
-}
-
-/// Report whether a position is at its line's implicit newline.
-fn isNewline(self: *Editor, pos: Pos) bool {
-    return pos.col == self.buffer.lineLen(pos.row);
-}
-
-/// Report a word boundary between positions, normally adjacent in a motion.
-/// Short words split at any class change; long words split only when entering
-/// or leaving the space class. For example, `o -> .` in `foo.bar` is a short-word
-/// boundary but not a long-word boundary.
-/// Entering or leaving a newline is a boundary for both kinds, even next to
-/// indentation spaces. Motion loops decide which boundaries end a selection.
-fn wordBoundary(self: *Editor, a: Pos, b: Pos, kind: WordKind) bool {
-    if (self.isNewline(a) != self.isNewline(b)) return true;
-
-    const ca = self.classAt(a);
-    const cb = self.classAt(b);
-
-    return switch (kind) {
-        .short => ca != cb,
-        .long => (ca == .space) != (cb == .space),
-    };
-}
-
 /// `w/W`: select toward the next short/long word start, stopping at newline boundaries.
-fn wordForwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
+fn wordForwardOnce(self: *Editor, extend: bool, kind: Motions.WordKind) void {
     self.status.clearRetainingCapacity();
-    var previous = self.sel.head;
-    var next = self.buffer.posForward(previous) orelse return;
-    var anchor = if (extend) self.sel.anchor else previous;
-
-    // Helix skips initial newlines and starts a fresh selection on the
-    // following line. Indentation is a separate step before its first word.
-    while (next.col == self.buffer.lineLen(next.row)) {
-        previous = next;
-        next = self.buffer.posForward(next) orelse return;
-        if (!extend) anchor = next;
+    if (Motions.selWordForward(&self.buffer, self.sel, extend, kind)) |sel| {
+        self.sel = sel;
+        self.goal_col = sel.head.col;
     }
-    if (previous.col == self.buffer.lineLen(previous.row) and !extend) anchor = next;
-
-    const start = next;
-    while (true) {
-        const boundary = self.wordBoundary(previous, next, kind) and
-            (next.col == self.buffer.lineLen(next.row) or self.classAt(next) != .space);
-        if (boundary) {
-            if (Pos.eql(next, start)) {
-                if (!extend) anchor = next;
-            } else {
-                break;
-            }
-        }
-        previous = next;
-        next = self.buffer.posForward(next) orelse break;
-    }
-    self.sel = .{ .anchor = anchor, .head = previous };
-    self.goal_col = previous.col;
 }
 
 /// Repeat `w/W` for the chosen word kind; `extend` retains the existing anchor.
-fn wordForward(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
+fn wordForward(self: *Editor, extend: bool, count: usize, kind: Motions.WordKind) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordForwardOnce(extend, kind);
 }
@@ -2275,7 +2156,7 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
         self.sel.head = edit_result.mapPos(self.sel.head);
     } else if (self.mode == .normal) {
         self.sel.anchor = target;
-        self.sel.head = self.posLeftOnce(edit_result.inserted_end);
+        self.sel.head = Motions.posLeft(&self.buffer, edit_result.inserted_end, 1);
     } else {
         unreachable;
     }
