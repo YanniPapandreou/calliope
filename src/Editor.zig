@@ -1384,41 +1384,16 @@ test "repeated W in select mode selects multiple words including punctuation" {
 }
 
 /// `e/E`: select to the next short/long word end, skipping initial newlines.
-fn wordEndOnce(self: *Editor, extend: bool, kind: WordKind) void {
+fn wordEndOnce(self: *Editor, extend: bool, kind: Motions.WordKind) void {
     self.status.clearRetainingCapacity();
-    var previous = self.sel.head;
-    var next = self.buffer.posForward(previous) orelse return;
-    var anchor = if (extend) self.sel.anchor else previous;
-
-    while (self.isNewline(next)) {
-        previous = next;
-        next = self.buffer.posForward(next) orelse return;
-        if (!extend) anchor = next;
+    if (Motions.selWordEnd(&self.buffer, self.sel, extend, kind)) |sel| {
+        self.sel = sel;
+        self.goal_col = sel.head.col;
     }
-    if (self.isNewline(previous) and !extend) anchor = next;
-
-    const start = next;
-    while (true) {
-        const boundary = self.wordBoundary(previous, next, kind) and
-            (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
-        if (boundary) {
-            if (Pos.eql(next, start)) {
-                // At a word end, leave the old endpoint behind and select
-                // the following whitespace through the next word's end.
-                if (!extend) anchor = next;
-            } else {
-                break;
-            }
-        }
-        previous = next;
-        next = self.buffer.posForward(next) orelse break;
-    }
-    self.sel = .{ .anchor = anchor, .head = previous };
-    self.goal_col = previous.col;
 }
 
 /// Repeat `e/E` for the chosen word kind; `extend` retains the existing anchor.
-fn wordEnd(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
+fn wordEnd(self: *Editor, extend: bool, count: usize, kind: Motions.WordKind) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordEndOnce(extend, kind);
 }
@@ -1494,41 +1469,16 @@ test "repeated E in select mode selects multiple words including punctuation" {
 }
 
 /// `b/B`: select to the previous short/long word start, stopping at newline boundaries.
-fn wordBackwardOnce(self: *Editor, extend: bool, kind: WordKind) void {
+fn wordBackwardOnce(self: *Editor, extend: bool, kind: Motions.WordKind) void {
     self.status.clearRetainingCapacity();
-    var previous = self.sel.head;
-    var next = self.buffer.posBackward(previous) orelse return;
-    var anchor = if (extend) self.sel.anchor else previous;
-
-    // Cross initial newlines without including them in the new selection.
-    while (self.isNewline(next)) {
-        previous = next;
-        next = self.buffer.posBackward(next) orelse return;
-        if (!extend) anchor = next;
+    if (Motions.selWordBackward(&self.buffer, self.sel, extend, kind)) |sel| {
+        self.sel = sel;
+        self.goal_col = sel.head.col;
     }
-    if (self.isNewline(previous) and !extend) anchor = next;
-
-    const start = next;
-    while (true) {
-        const boundary = self.wordBoundary(previous, next, kind) and
-            (self.classAt(previous) != .space or self.isNewline(previous) or self.isNewline(next));
-        if (boundary) {
-            if (Pos.eql(next, start)) {
-                // The old cursor belongs to the selection we just left.
-                if (!extend) anchor = next;
-            } else {
-                break;
-            }
-        }
-        previous = next;
-        next = self.buffer.posBackward(next) orelse break;
-    }
-    self.sel = .{ .anchor = anchor, .head = previous };
-    self.goal_col = previous.col;
 }
 
 /// Repeat `b/B` for the chosen word kind; `extend` retains the existing anchor.
-fn wordBackward(self: *Editor, extend: bool, count: usize, kind: WordKind) void {
+fn wordBackward(self: *Editor, extend: bool, count: usize, kind: Motions.WordKind) void {
     std.debug.assert(count > 0);
     for (0..count) |_| self.wordBackwardOnce(extend, kind);
 }

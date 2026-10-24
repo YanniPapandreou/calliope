@@ -144,3 +144,65 @@ pub fn selWordForward(buffer: *const Buffer, current: Selection, extend: bool, k
     }
     return .{ .anchor = anchor, .head = previous };
 }
+
+pub fn selWordEnd(buffer: *const Buffer, current: Selection, extend: bool, kind: WordKind) ?Selection {
+    var previous = current.head;
+    var next = buffer.posForward(previous) orelse return null;
+    var anchor = if (extend) current.anchor else previous;
+
+    while (isNewline(buffer, next)) {
+        previous = next;
+        next = buffer.posForward(next) orelse return null;
+        if (!extend) anchor = next;
+    }
+    if (isNewline(buffer, previous) and !extend) anchor = next;
+
+    const start = next;
+    while (true) {
+        const boundary = wordBoundary(buffer, previous, next, kind) and
+            (classAt(buffer, previous) != .space or isNewline(buffer, previous) or isNewline(buffer, next));
+        if (boundary) {
+            if (Pos.eql(next, start)) {
+                // At a word end, leave the old endpoint behind and select
+                // the following whitespace through the next word's end.
+                if (!extend) anchor = next;
+            } else {
+                break;
+            }
+        }
+        previous = next;
+        next = buffer.posForward(next) orelse break;
+    }
+    return .{ .anchor = anchor, .head = previous };
+}
+
+pub fn selWordBackward(buffer: *const Buffer, current: Selection, extend: bool, kind: WordKind) ?Selection {
+    var previous = current.head;
+    var next = buffer.posBackward(previous) orelse return null;
+    var anchor = if (extend) current.anchor else previous;
+
+    // Cross initial newlines without including them in the new selection.
+    while (isNewline(buffer, next)) {
+        previous = next;
+        next = buffer.posBackward(next) orelse return null;
+        if (!extend) anchor = next;
+    }
+    if (isNewline(buffer, previous) and !extend) anchor = next;
+
+    const start = next;
+    while (true) {
+        const boundary = wordBoundary(buffer, previous, next, kind) and
+            (classAt(buffer, previous) != .space or isNewline(buffer, previous) or isNewline(buffer, next));
+        if (boundary) {
+            if (Pos.eql(next, start)) {
+                // The old cursor belongs to the selection we just left.
+                if (!extend) anchor = next;
+            } else {
+                break;
+            }
+        }
+        previous = next;
+        next = buffer.posBackward(next) orelse break;
+    }
+    return .{ .anchor = anchor, .head = previous };
+}
