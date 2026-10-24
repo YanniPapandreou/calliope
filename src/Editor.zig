@@ -21,6 +21,7 @@ const Selection = @import("Selection.zig");
 const EditResult = @import("EditResult.zig");
 const EditorSnapshot = @import("EditorSnapshot.zig");
 const EditorView = @import("EditorView.zig");
+const AutoPair = @import("AutoPair.zig");
 
 /// The editor state and operations defined by this module.
 const Editor = @This();
@@ -527,55 +528,11 @@ fn insertKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
-const auto_pairs = [_]struct { open: u8, close: u8 }{
-    .{ .open = '(', .close = ')' },
-    .{ .open = '{', .close = '}' },
-    .{ .open = '[', .close = ']' },
-    .{ .open = '\'', .close = '\'' },
-    .{ .open = '"', .close = '"' },
-    .{ .open = '`', .close = '`' },
-};
-
-/// Return a closer when a single-byte opener is allowed by its surrounding text.
-fn autoPairClosing(self: *const Editor, text: []const u8) ?u8 {
-    if (text.len != 1) return null;
-    for (auto_pairs) |pair| {
-        if (text[0] != pair.open) continue;
-        if (self.buffer.byteAt(self.sel.head)) |next| {
-            if (std.ascii.isAlphanumeric(next)) return null;
-        }
-        // Symmetric pairs (quotes) should not add a closer after a word.
-        if (pair.open == pair.close) {
-            if (self.buffer.posBackward(self.sel.head)) |prev_pos| {
-                if (self.buffer.byteAt(prev_pos)) |prev| {
-                    if (std.ascii.isAlphanumeric(prev)) return null;
-                }
-            }
-        }
-        return pair.close;
-    }
-    return null;
-}
-
-/// Return the inclusive Backspace deletion endpoint: `head` for an empty
-/// matching auto-pair, or `prev` for ordinary single-character deletion.
-fn backspaceEnd(self: *const Editor, prev: Pos, head: Pos) Pos {
-    const previous_byte = self.buffer.byteAt(prev) orelse return prev;
-    const current_byte = self.buffer.byteAt(head) orelse return prev;
-
-    for (auto_pairs) |pair| {
-        if (pair.open == previous_byte and pair.close == current_byte) {
-            return head;
-        }
-    }
-    return prev;
-}
-
 /// Delete the previous character or an empty matching pair, updating the selection.
 fn backspace(self: *Editor) !void {
     const head = self.sel.head;
     const prev = self.buffer.posBackward(head) orelse return;
-    const end = self.backspaceEnd(prev, head);
+    const end = AutoPair.backspaceEnd(&self.buffer, prev, head);
     const after_deleted = self.buffer.posForwardOrEnd(end);
     const edit_result = try self.applyEdit(prev, after_deleted, "");
     self.sel.anchor = edit_result.mapPos(self.sel.anchor);
@@ -632,7 +589,7 @@ test "backspace preserves editor state at every allocation failure when deleting
 /// Insert typed text, adding a matching closer when allowed by the surrounding text.
 fn insertTypedText(self: *Editor, text: []const u8) !void {
     // Inspect the original neighbors before inserting the opening character.
-    const closing = self.autoPairClosing(text);
+    const closing = AutoPair.autoPairClosing(&self.buffer, self.sel.head, text);
     if (closing == null) {
         try self.insertBytes(text);
         return;
