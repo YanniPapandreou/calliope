@@ -1594,12 +1594,7 @@ fn selectLine(self: *Editor, count: usize) void {
 /// `X`: Extend selection to line bounds.
 fn extendToLineBounds(self: *Editor) void {
     self.status.clearRetainingCapacity();
-    const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
-    const lo = self.sel.min();
-    const hi = self.sel.max();
-    self.sel.anchor = .{ .row = lo.row, .col = 0 };
-    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
-    if (reversed) std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+    self.sel = Motions.selExtendToLineBounds(&self.buffer, self.sel);
 }
 
 test "extending to line bounds works in normal mode" {
@@ -1662,24 +1657,7 @@ test "extending to line bounds works in select mode when head is before anchor" 
 /// `Alt-x`: Shrink selection to line bounds.
 fn shrinkToLineBounds(self: *Editor) void {
     self.status.clearRetainingCapacity();
-    // if selection is only on one line do nothing
-    if (self.sel.anchor.row == self.sel.head.row) return;
-    const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
-    var lo = self.sel.min();
-    var hi = self.sel.max();
-    if (lo.col != 0 and lo.row + 1 < self.buffer.lineCount()) {
-        lo.row += 1;
-        lo.col = 0;
-    }
-    if (lo.row == hi.row and hi.col < self.buffer.lineLen(hi.row)) {
-        hi.col = 0;
-    } else if (hi.col < self.buffer.lineLen(hi.row) and hi.row - 1 >= 0) {
-        hi.row -= 1;
-        hi.col = self.buffer.lineLen(hi.row);
-    }
-    self.sel.anchor = lo;
-    self.sel.head = hi;
-    if (reversed) std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
+    self.sel = Motions.selShrinkToLineBounds(&self.buffer, self.sel);
 }
 
 test "shrinking to line bounds works in normal mode" {
@@ -1714,66 +1692,6 @@ fn expectShrinkToLineBounds(mode: Mode, reversed: bool) !void {
         try expectSelectedText(&editor, "This is cool!\nLike really cool!\n");
         try std.testing.expectEqualDeep(expected, editor.sel);
         try std.testing.expectEqual(mode, editor.mode);
-    }
-}
-
-test "shrinking to line bounds only removes partially selected edge lines" {
-    const cases = .{
-        .{ Pos{ .row = 0, .col = 2 }, Pos{ .row = 2, .col = 5 }, Pos{ .row = 1, .col = 0 }, Pos{ .row = 2, .col = 5 }, "beta\ngamma\n" },
-        .{ Pos{ .row = 0, .col = 0 }, Pos{ .row = 2, .col = 2 }, Pos{ .row = 0, .col = 0 }, Pos{ .row = 1, .col = 4 }, "alpha\nbeta\n" },
-        .{ Pos{ .row = 0, .col = 0 }, Pos{ .row = 2, .col = 5 }, Pos{ .row = 0, .col = 0 }, Pos{ .row = 2, .col = 5 }, "alpha\nbeta\ngamma\n" },
-        .{ Pos{ .row = 0, .col = 2 }, Pos{ .row = 2, .col = 2 }, Pos{ .row = 1, .col = 0 }, Pos{ .row = 1, .col = 4 }, "beta\n" },
-    };
-    inline for (cases) |case| {
-        for ([_]Mode{ .normal, .select }) |mode| {
-            for ([_]bool{ false, true }) |reversed| {
-                var editor = try initTestEditor("alpha\nbeta\ngamma\ndelta");
-                defer editor.deinit();
-                editor.mode = mode;
-                editor.sel = .{ .anchor = case[0], .head = case[1] };
-                var expected: Selection = .{ .anchor = case[2], .head = case[3] };
-                if (reversed) {
-                    std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
-                    std.mem.swap(Pos, &expected.anchor, &expected.head);
-                }
-                try editor.handleKey(.{ .codepoint = 'x', .mods = .{ .alt = true } });
-                try expectSelectedText(&editor, case[4]);
-                try std.testing.expectEqualDeep(expected, editor.sel);
-            }
-        }
-    }
-}
-
-test "shrinking to line bounds leaves single-line selections unchanged" {
-    for ([_]Mode{ .normal, .select }) |mode| {
-        for ([_]bool{ false, true }) |reversed| {
-            var editor = try initTestEditor("alpha\nbeta\ngamma");
-            defer editor.deinit();
-            editor.mode = mode;
-            editor.sel = .{ .anchor = .{ .row = 1, .col = 1 }, .head = .{ .row = 1, .col = 2 } };
-            if (reversed) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
-            const expected = editor.sel;
-            try editor.handleKey(.{ .codepoint = 'x', .mods = .{ .alt = true } });
-            try std.testing.expectEqualDeep(expected, editor.sel);
-            try expectSelectedText(&editor, "et");
-        }
-    }
-}
-
-test "shrinking to line bounds behaves correctly when partially selected only two lines" {
-    for ([_]Mode{ .normal, .select }) |mode| {
-        for ([_]bool{ false, true }) |reversed| {
-            var editor = try initTestEditor("alpha\nbeta\ngamma\ndelta");
-            defer editor.deinit();
-            editor.mode = mode;
-            editor.sel = .{ .anchor = .{ .row = 1, .col = 1 }, .head = .{ .row = 2, .col = 3 } };
-            if (reversed) std.mem.swap(Pos, &editor.sel.anchor, &editor.sel.head);
-            try editor.handleKey(.{ .codepoint = 'x', .mods = .{ .alt = true } });
-            const expected_pos = Pos{ .col = 0, .row = 2 };
-            const expected_sel = Selection{ .anchor = expected_pos, .head = expected_pos };
-            try std.testing.expectEqualDeep(expected_sel, editor.sel);
-            try expectSelectedText(&editor, "g");
-        }
     }
 }
 

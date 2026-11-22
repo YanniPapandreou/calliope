@@ -241,6 +241,108 @@ pub fn selLineOnce(buffer: *const Buffer, current: Selection) Selection {
     };
 }
 
+/// Expand the current selection to the bounds of its earliest and latest rows.
+/// Preserve anchor/head direction while covering column zero of the earliest row
+/// through the latest row's line end, including its implicit newline boundary or EOF.
+/// Does not add another row when already at line bounds or modify editor state.
+pub fn selExtendToLineBounds(buffer: *const Buffer, current: Selection) Selection {
+    const reversed = Pos.lessThan(current.head, current.anchor);
+    const lo = current.min();
+    const hi = current.max();
+    var sel = Selection{
+        .anchor = .{ .row = lo.row, .col = 0 },
+        .head = .{ .row = hi.row, .col = buffer.lineLen(hi.row) },
+    };
+    if (reversed) std.mem.swap(Pos, &sel.anchor, &sel.head);
+    return sel;
+}
+
+/// Shrink a multiline selection inward to line bounds, preserving its direction.
+/// Exclude a partially selected first row and a partially selected last row;
+/// retain edges already at column zero or their line-end boundary. If trimming
+/// leaves only a partial final row, collapse to column zero of that row.
+/// Single-row selections are unchanged. Only calculates a selection; the caller
+/// applies it and decides whether to update status or the preferred column.
+pub fn selShrinkToLineBounds(buffer: *const Buffer, current: Selection) Selection {
+    // if current selection is only on one line do nothing and return selection unchanged
+    if (current.anchor.row == current.head.row) return current;
+    const reversed = Pos.lessThan(current.head, current.anchor);
+    var lo = current.min();
+    var hi = current.max();
+    if (lo.col != 0 and lo.row + 1 < buffer.lineCount()) {
+        lo.row += 1;
+        lo.col = 0;
+    }
+    if (lo.row == hi.row and hi.col < buffer.lineLen(hi.row)) {
+        hi.col = 0;
+    } else if (hi.col < buffer.lineLen(hi.row) and hi.row - 1 >= 0) {
+        hi.row -= 1;
+        hi.col = buffer.lineLen(hi.row);
+    }
+    if (reversed) std.mem.swap(Pos, &lo, &hi);
+    return .{ .anchor = lo, .head = hi };
+}
+
+test "shrinking to line bounds only removes partially selected edge lines" {
+    const cases = .{
+        .{ Pos{ .row = 0, .col = 2 }, Pos{ .row = 2, .col = 5 }, Pos{ .row = 1, .col = 0 }, Pos{ .row = 2, .col = 5 }, "beta\ngamma\n" },
+        .{ Pos{ .row = 0, .col = 0 }, Pos{ .row = 2, .col = 2 }, Pos{ .row = 0, .col = 0 }, Pos{ .row = 1, .col = 4 }, "alpha\nbeta\n" },
+        .{ Pos{ .row = 0, .col = 0 }, Pos{ .row = 2, .col = 5 }, Pos{ .row = 0, .col = 0 }, Pos{ .row = 2, .col = 5 }, "alpha\nbeta\ngamma\n" },
+        .{ Pos{ .row = 0, .col = 2 }, Pos{ .row = 2, .col = 2 }, Pos{ .row = 1, .col = 0 }, Pos{ .row = 1, .col = 4 }, "beta\n" },
+    };
+    inline for (cases) |case| {
+        for ([_]bool{ false, true }) |reversed| {
+            var buf = try Buffer.init(std.testing.allocator);
+            defer buf.deinit();
+            _ = try buf.insertText(.{}, "alpha\nbeta\ngamma\ndelta");
+            var current: Selection = .{ .anchor = case[0], .head = case[1] };
+            var expected: Selection = .{ .anchor = case[2], .head = case[3] };
+            if (reversed) {
+                std.mem.swap(Pos, &current.anchor, &current.head);
+                std.mem.swap(Pos, &expected.anchor, &expected.head);
+            }
+            const result = selShrinkToLineBounds(&buf, current);
+            const result_text = try buf.copyRange(result.min(), result.max(), std.testing.allocator);
+            defer std.testing.allocator.free(result_text);
+            try std.testing.expectEqualStrings(case[4], result_text);
+            try std.testing.expectEqualDeep(expected, result);
+        }
+    }
+}
+
+test "shrinking to line bounds leaves single-line selections unchanged" {
+    for ([_]bool{ false, true }) |reversed| {
+        var buf = try Buffer.init(std.testing.allocator);
+        defer buf.deinit();
+        _ = try buf.insertText(.{}, "alpha\nbeta\ngamma\ndelta");
+        var current: Selection = .{ .anchor = .{ .row = 1, .col = 1 }, .head = .{ .row = 1, .col = 2 } };
+        if (reversed) std.mem.swap(Pos, &current.anchor, &current.head);
+        const expected = current;
+        const result = selShrinkToLineBounds(&buf, current);
+        const result_text = try buf.copyRange(result.min(), result.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualDeep(expected, result);
+        try std.testing.expectEqualStrings("et", result_text);
+    }
+}
+
+test "shrinking to line bounds behaves correctly when partially selected only two lines" {
+    for ([_]bool{ false, true }) |reversed| {
+        var buf = try Buffer.init(std.testing.allocator);
+        defer buf.deinit();
+        _ = try buf.insertText(.{}, "alpha\nbeta\ngamma\ndelta");
+        var current: Selection = .{ .anchor = .{ .row = 1, .col = 1 }, .head = .{ .row = 2, .col = 3 } };
+        if (reversed) std.mem.swap(Pos, &current.anchor, &current.head);
+        const expected_pos = Pos{ .col = 0, .row = 2 };
+        const expected_sel = Selection{ .anchor = expected_pos, .head = expected_pos };
+        const result = selShrinkToLineBounds(&buf, current);
+        const result_text = try buf.copyRange(result.min(), result.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualDeep(expected_sel, result);
+        try std.testing.expectEqualStrings("g", result_text);
+    }
+}
+
 /// Find the first non-space byte in a line, or return zero for an all-space line.
 pub fn firstNonBlank(buffer: *const Buffer, row: usize) usize {
     const l = buffer.line(row);
