@@ -151,6 +151,45 @@ pub fn selWordForward(buffer: *const Buffer, current: Selection, extend: bool, k
     return .{ .anchor = anchor, .head = previous };
 }
 
+test "w separates punctuation and indentation at newline boundaries" {
+    var buffer = try Buffer.init(std.testing.allocator);
+    defer buffer.deinit();
+    _ = try buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    var current: Selection = .{};
+
+    const expected = [_][]const u8{
+        "pub ", "const ", "Mode ", "= ",   "enum ",  "{",
+        "    ", "normal", ",",     "    ", "insert", ",",
+        "    ", "select", ",",     "    ", "goto",   ", ",
+        "// ",
+    };
+    for (expected) |word| {
+        const next = selWordForward(&buffer, current, false, .short);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const selected = try buffer.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(selected);
+        try std.testing.expectEqualStrings(word, selected);
+    }
+}
+
+test "W separates punctuation and indentation at newline boundaries" {
+    var buffer = try Buffer.init(std.testing.allocator);
+    defer buffer.deinit();
+    _ = try buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    var current: Selection = .{};
+
+    const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum ", "{", "    ", "normal,", "    ", "insert,", "    ", "select,", "    ", "goto, ", "// ", "minor" };
+    for (expected) |word| {
+        const next = selWordForward(&buffer, current, false, .long);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const selected = try buffer.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(selected);
+        try std.testing.expectEqualStrings(word, selected);
+    }
+}
+
 /// Calculate one e/E selection toward the next short/long word end.
 /// Skip initial line ends; when already at a word end, advance through following
 /// whitespace toward the next word end. With extend, retain current.anchor;

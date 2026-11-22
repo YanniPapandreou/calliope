@@ -1315,22 +1315,6 @@ test "repeated w does not select the previous trailing space" {
     }
 }
 
-test "w separates punctuation and indentation at newline boundaries" {
-    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
-    defer editor.deinit();
-
-    const expected = [_][]const u8{
-        "pub ", "const ", "Mode ", "= ",   "enum ",  "{",
-        "    ", "normal", ",",     "    ", "insert", ",",
-        "    ", "select", ",",     "    ", "goto",   ", ",
-        "// ",
-    };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'w' });
-        try expectSelectedText(&editor, word);
-    }
-}
-
 test "repeated w in select mode selects multiple words" {
     var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
@@ -1350,17 +1334,6 @@ test "W includes punctuation within a long word" {
 
     try expectSelectedText(&editor, "foo.bar(x) ");
     try std.testing.expectEqualDeep(Pos{ .col = 10 }, editor.sel.head);
-}
-
-test "W separates punctuation and indentation at newline boundaries" {
-    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
-    defer editor.deinit();
-
-    const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum ", "{", "    ", "normal,", "    ", "insert,", "    ", "select,", "    ", "goto, ", "// ", "minor" };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'W' });
-        try expectSelectedText(&editor, word);
-    }
 }
 
 test "repeated W in select mode selects multiple words including punctuation" {
