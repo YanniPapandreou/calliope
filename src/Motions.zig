@@ -257,6 +257,27 @@ pub fn selExtendToLineBounds(buffer: *const Buffer, current: Selection) Selectio
     return sel;
 }
 
+test "selExtendToLineBounds preserves direction and is idempotent" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc);
+    defer buffer.deinit();
+    _ = try buffer.insertText(.{}, "Hello from Calliope!\nThis is cool!\nLike really cool!\nYay!");
+    for ([_]bool{ false, true }) |reversed| {
+        var current: Selection = .{ .anchor = .{ .row = 1, .col = 3 }, .head = .{ .row = 2, .col = 7 } };
+        var expected: Selection = .{ .anchor = .{ .row = 1 }, .head = .{ .row = 2, .col = 17 } };
+        if (reversed) {
+            std.mem.swap(Pos, &current.anchor, &current.head);
+            std.mem.swap(Pos, &expected.anchor, &expected.head);
+        }
+        const result = selExtendToLineBounds(&buffer, current);
+        try std.testing.expectEqualDeep(expected, result);
+        const selected = try buffer.copyRange(result.min(), result.max(), alloc);
+        defer alloc.free(selected);
+        try std.testing.expectEqualStrings("This is cool!\nLike really cool!\n", selected);
+        try std.testing.expectEqualDeep(result, selExtendToLineBounds(&buffer, result));
+    }
+}
+
 /// Shrink a multiline selection inward to line bounds, preserving its direction.
 /// Exclude a partially selected first row and a partially selected last row;
 /// retain edges already at column zero or their line-end boundary. If trimming
