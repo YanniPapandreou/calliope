@@ -1,6 +1,7 @@
 //! Byte-oriented movement calculations over a read-only buffer. Helpers return
-//! positions without changing editor selection, mode, goal column, or status.
-//! Callers provide valid starting positions; horizontal counts must be positive.
+//! positions or inclusive selections without changing editor state or buffer text.
+//! Callers apply results and manage mode, goal column, status, and repetition.
+//! Inputs must be valid buffer positions/selections; horizontal counts must be positive.
 
 // ---------------------------------------------------------------------------
 // Imports and module aliases
@@ -91,7 +92,7 @@ fn classAt(buffer: *const Buffer, pos: Pos) CharClass {
     return classify(l[pos.col]);
 }
 
-/// Report whether a position is at its line's implicit newline.
+/// Report whether a position is at its line end, including the final EOF boundary.
 fn isNewline(buffer: *const Buffer, pos: Pos) bool {
     return pos.col == buffer.lineLen(pos.row);
 }
@@ -114,6 +115,11 @@ fn wordBoundary(buffer: *const Buffer, a: Pos, b: Pos, kind: WordKind) bool {
     };
 }
 
+/// Calculate one w/W selection toward the next short/long word start.
+/// Initial line ends are crossed; later newline boundaries end a motion step,
+/// with indentation handled separately from the following word. With extend,
+/// retain current.anchor; otherwise choose a fresh anchor along the traversed range.
+/// Return null if traversal cannot form a result, leaving the caller to retain state.
 pub fn selWordForward(buffer: *const Buffer, current: Selection, extend: bool, kind: WordKind) ?Selection {
     var previous = current.head;
     var next = buffer.posForward(previous) orelse return null;
@@ -145,6 +151,10 @@ pub fn selWordForward(buffer: *const Buffer, current: Selection, extend: bool, k
     return .{ .anchor = anchor, .head = previous };
 }
 
+/// Calculate one e/E selection toward the next short/long word end.
+/// Skip initial line ends; when already at a word end, advance through following
+/// whitespace toward the next word end. With extend, retain current.anchor;
+/// otherwise calculate a fresh anchor. Return null when traversal cannot proceed.
 pub fn selWordEnd(buffer: *const Buffer, current: Selection, extend: bool, kind: WordKind) ?Selection {
     var previous = current.head;
     var next = buffer.posForward(previous) orelse return null;
@@ -176,6 +186,11 @@ pub fn selWordEnd(buffer: *const Buffer, current: Selection, extend: bool, kind:
     return .{ .anchor = anchor, .head = previous };
 }
 
+/// Calculate one b/B selection toward the previous short/long word start.
+/// Cross initial line ends and stop at subsequent word/newline boundaries.
+/// With extend, retain current.anchor; otherwise calculate a fresh anchor,
+/// excluding the old endpoint when it belongs to the range being left.
+/// Return null when traversal cannot proceed toward the buffer start.
 pub fn selWordBackward(buffer: *const Buffer, current: Selection, extend: bool, kind: WordKind) ?Selection {
     var previous = current.head;
     var next = buffer.posBackward(previous) orelse return null;
@@ -205,4 +220,32 @@ pub fn selWordBackward(buffer: *const Buffer, current: Selection, extend: bool, 
         next = buffer.posBackward(next) orelse break;
     }
     return .{ .anchor = anchor, .head = previous };
+}
+
+/// Expand the selected rows to whole-line bounds, returning a forward selection.
+/// If the anchor already starts the earliest selected row and the head-side
+/// bound reaches the last selected line end, include one more row when available.
+/// The returned head is the final selected row's line end (possibly EOF).
+pub fn selLineOnce(buffer: *const Buffer, current: Selection) Selection {
+    const lo = current.min();
+    var hi = current.max();
+    const full_line = current.anchor.col == 0 and
+        lo.row == current.anchor.row and
+        hi.col >= buffer.lineLen(hi.row);
+    if (full_line and hi.row + 1 < buffer.lineCount()) {
+        hi.row += 1;
+    }
+    return .{
+        .anchor = .{ .row = lo.row, .col = 0 },
+        .head = .{ .row = hi.row, .col = buffer.lineLen(hi.row) },
+    };
+}
+
+/// Find the first non-space byte in a line, or return zero for an all-space line.
+pub fn firstNonBlank(buffer: *const Buffer, row: usize) usize {
+    const l = buffer.line(row);
+    for (l, 0..) |ch, i| {
+        if (ch != ' ') return i;
+    }
+    return 0;
 }

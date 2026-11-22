@@ -282,7 +282,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         self.moveTo(pos, false);
         self.enterInsert();
     } else if (key.matches('I', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, false);
+        self.moveTo(.{ .row = self.sel.head.row, .col = Motions.firstNonBlank(&self.buffer, self.sel.head.row) }, false);
         self.enterInsert();
     } else if (key.matches('A', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, false);
@@ -411,7 +411,7 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
         self.goal_col = self.sel.head.col;
         self.mode = .insert;
     } else if (key.matches('I', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, true);
+        self.moveTo(.{ .row = self.sel.head.row, .col = Motions.firstNonBlank(&self.buffer, self.sel.head.row) }, true);
         self.goal_col = self.sel.head.col;
         self.mode = .insert;
     } else if (key.matches('A', .{})) {
@@ -888,7 +888,7 @@ fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
     } else if (key.matches('l', .{})) {
         self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, extend);
     } else if (key.matches('s', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.firstNonBlank(self.sel.head.row) }, extend);
+        self.moveTo(.{ .row = self.sel.head.row, .col = Motions.firstNonBlank(&self.buffer, self.sel.head.row) }, extend);
     }
 }
 
@@ -1284,15 +1284,6 @@ fn halfPage(self: *Editor, sign: isize, extend: bool) void {
     self.moveVertical(sign * jump, extend);
 }
 
-/// Find the first non-space byte in a line, or return zero for an all-space line.
-fn firstNonBlank(self: *Editor, row: usize) usize {
-    const l = self.buffer.line(row);
-    for (l, 0..) |ch, i| {
-        if (ch != ' ') return i;
-    }
-    return 0;
-}
-
 // ---------------------------------------------------------------------------
 // Word motions
 // ---------------------------------------------------------------------------
@@ -1590,16 +1581,7 @@ test "repeated B in select mode after W undoes selections" {
 /// `x`: select the whole current line; press again to extend downwards.
 fn selectLineOnce(self: *Editor) void {
     self.status.clearRetainingCapacity();
-    const lo = self.sel.min();
-    var hi = self.sel.max();
-    const full_line = self.sel.anchor.col == 0 and
-        lo.row == self.sel.anchor.row and
-        hi.col >= self.buffer.lineLen(hi.row);
-    if (full_line and hi.row + 1 < self.buffer.lineCount()) {
-        hi.row += 1;
-    }
-    self.sel.anchor = .{ .row = lo.row, .col = 0 };
-    self.sel.head = .{ .row = hi.row, .col = self.buffer.lineLen(hi.row) };
+    self.sel = Motions.selLineOnce(&self.buffer, self.sel);
     self.goal_col = self.sel.head.col;
 }
 
