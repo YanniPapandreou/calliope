@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 22 October 2026.
+Updated: 22 November 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 22 October 2026 after reviewing EditResult and all updated callers.
+- Latest `zig build test`: passed on 22 November 2026 after moving both w/W newline-boundary tests into Motions. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -34,7 +34,7 @@ Tests cover validation across rows; exact slices, empty lines and trailing newli
 
 ### Editor
 
-- Private `applyEdit(start, end, text) !EditResult` delegates to `Buffer.replaceRange`; EditResult currently has only inserted_end: Pos. Selection/mode/goal are caller-owned policy. No history or mapping method yet.
+- Private `applyEdit(start, end, text) !EditResult` delegates to `Buffer.replaceRange`; EditResult now includes start/old_end/inserted_end and mapPos. Selection/mode/goal remain caller-owned policy. No live history recording yet.
 - `insertBytes` calls `applyEdit(start, start, text)`, then remaps anchor with `posAfterInsertion`, assigns head to inserted endpoint, and updates `goal_col`.
 - Direct tests protect reversed-selection insertion, multiline insertion, collapsed selection, unchanged state on allocation failure, and `applyEdit` leaving selection/mode/goal untouched. Existing keypress integration tests are retained.
 - `goal_col` remembers the desired byte column during vertical movement across short lines. Typing establishes a new goal at the resulting cursor column.
@@ -104,13 +104,52 @@ Assistant added, at explicit request, `loadFile preserves text path and dirty st
 - `EditResult` is now a private struct beside applyEdit with one field, inserted_end: Pos. applyEdit returns !EditResult and wraps buffer.replaceRange. Every endpoint-using caller and the direct test were updated; commands discarding results still do so. Reviewed diff and full suite pass.
 - User asked to avoid intermediate edit_result variables when only endpoint is needed: `(try self.applyEdit(start, start, text)).inserted_end` is valid. Inspect current code to see whether they adopted this simplification; it does not change semantics.
 
-## Immediate next task: EditResult position mapping
+## Completed since 22 October: mapping and history building blocks
 
-This task was proposed but not started at latest review. Add original `start` and `end` metadata to EditResult alongside inserted_end, and a method mapping an old position by composing existing posAfterDeletion then posAfterInsertion. Keep command-specific cursor placement/selection policies outside this method. It must not access invalidated line storage or allocate.
+- EditResult mapPos composes deletion then insertion with the existing following-text boundary affinity. Direct tests cover before/inside/start/end/after, insertion/deletion, multiline edits, no-ops, EOF and whole deletion; Editor has one metadata integration test. Typing/pairing/backspace/select-paste now call mapPos. Explicit cursor policies remain in commands.
+- EditRecord.init takes allocator, *const Buffer, start/end and []const u8 replacement; sliceRange captures exact removed bytes, dupe owns inserted bytes, errdefer cleans partial preparation. No mutation; inserted_end starts at start and must be finalized after successful editing. Tests check ownership independent of input/buffer, range/EOF behavior and preparation allocation failures.
+- EditorSnapshot is data only. Editor.captureSnapshot/restoreSnapshot handle editor fields. Snapshot test stays in Editor.
+- Transaction owns ordered ArrayList(EditRecord), before/after snapshots and nested deinit. Test moved to Transaction.zig, uses Buffer and explicit snapshots, reserves capacity before record transfers and checks two sequential records. Imported in Editor's test block so its tests are included. No recording/replay/history stacks exist yet.
 
-Tests should establish before/inside/at-start/at-end/after-range behavior, same-row and multiline edits, pure insertion/deletion, and empty edits. Existing insertion affinity moves a position exactly at start after inserted bytes. For replacement, compose deletion then insertion under that same explicit affinity. Do not change command callers until the mapping contract is tested. Preserve existing public behavior and failure safety.
+## Current focus: reduce large modules; history explicitly paused
 
-After mapping is stable, migrate appropriate callers incrementally, then plan owned history edits/transactions/replay/saved-revision tracking. History is still absent. Give one brief task and fewer hints unless the user asks for details or code.
+The user explicitly paused history to work on module separation. Do not automatically resume the earlier History-container task. They prefer short specific next tasks, exact test names when migrating tests, and extra hints only when asked. They sometimes explicitly ask the assistant to move tests or add documentation; those requests authorize those edits, not unrelated source changes.
+
+Current module layout:
+
+- Pos.zig: file-as-struct row/byte-column and comparisons, with line-end/EOF docs.
+- Mode.zig: pub const Mode enum and label. File itself is not an enum.
+- Selection.zig: inclusive selection helpers, including trim reading Buffer. Imports Pos/Buffer; Buffer imports Pos only. Earlier editor_types proposal was dropped to avoid dependency cycles.
+- EditResult.zig: metadata, mapping helpers and pure mapping tests. Editor metadata integration test remains.
+- EditRecord.zig: owned record/constructor/cleanup and focused tests.
+- EditorSnapshot.zig: value fields only, importing Mode/Selection; capture/restore test remains in Editor.
+- Transaction.zig: ownership container and Buffer-based test. No Editor dependency.
+- EditorView.zig: rendering, ASCII/grapheme helpers and scrolling. Imports Editor; Editor.draw delegates. Zig mutual imports compile here. Scrolling takes *Editor; read-only draw helpers take *const Editor. Circular import is intentional for this initial extraction, not an accidental dependency between stored structs. Full build/test passed when reviewed.
+- AutoPair.zig: pair table and read-only autoPairClosing/backspaceEnd taking explicit Buffer/positions. Inclusive backspace endpoint contract retained. Editor performs atomic edits and state updates. Module/helper docs added; build/test passed.
+- Motions.zig: horizontal helpers; posVertical row clamping (column intentionally unclamped, caller moveTo handles it); word classification and selWordForward/selWordEnd/selWordBackward; firstNonBlank; selLineOnce; selExtendToLineBounds; selShrinkToLineBounds. These read Buffer and return positions/selections. Editor wrappers clear status, apply results, preserve/update goal as before, and repeat counts. All three word families extracted; no known incomplete references remain.
+
+Line-selection extraction preserves original behavior: selLineOnce returns forward selection; extend/shrink preserve direction. Extend/shrink Editor wrappers do not change goal_col. Shrink uses original boundary logic, including collapsed column-zero outcome for two partial lines; this was an extraction, not a redesign. Existing unsigned `hi.row - 1 >= 0` guard remains as original code; broader arithmetic cleanup was not part of migration.
+
+### Focused tests moved so far
+
+In Motions.zig:
+
+- `shrinking to line bounds only removes partially selected edge lines`: direct case table, both directions, no redundant mode loop, returned selection and copied selected text assertions.
+- `shrinking to line bounds leaves single-line selections unchanged`.
+- `shrinking to line bounds behaves correctly when partially selected only two lines`.
+- `selExtendToLineBounds preserves direction and is idempotent`: both directions, exact endpoints/text and repeated calculation. Replaced the two reversed normal/select extension tests.
+- `w separates punctuation and indentation at newline boundaries`.
+- `W separates punctuation and indentation at newline boundaries`.
+
+The w/W tests use Buffer and current Selection, repeatedly call selWordForward with extend=false and short/long kind, assert non-null, pass result into next step, copy/free selected bytes, and keep the original expected sequences. Latest suite passes after this migration. No implementation changed while moving those tests.
+
+In Editor, retain two forward X keybinding tests with explicit normal/select mode-preservation assertions, four Alt-x mode/direction integration tests and helper, word count/select-mode/goal/status integration tests, and representative full workflows.
+
+## Immediate next task
+
+Continue moving detailed e/E and b/B traversal cases into Motions with Buffer/Selection-based direct calls, preserving expected sequences and both relevant word kinds. Inspect current names/source first and name specific tests; do not say only "move the word tests". Retain representative keypress, count, selection-extension, goal/status and mode tests in Editor. The user has not authorized this next migration yet; explain it briefly and let them attempt it unless they ask you to implement it.
+
+History work remains paused. When explicitly resumed, next ownership step is History.zig undo/redo ArrayList(Transaction), clear/deinit and reuse/leak tests, separate from live recording/replay. Transaction.deinit may need pub visibility for that future use. No history methods have been integrated into applyEdit.
 
 ## Performance decision
 
@@ -121,8 +160,8 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 ## Remaining roadmap and cautions
 
 - All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
-- Buffer loading and startup Editor.open staging are complete with tests. Next: EditResult position mapping, then history/transactions/revision-based dirty tracking. Command extraction/typed dispatch/configurable bindings are still incomplete.
-- `applyEdit` returns !EditResult containing inserted_end only; no history, removed-byte recording, or mapping method yet. Commands still use existing mapping helpers.
+- Buffer loading and startup Editor.open staging, EditResult mapping and history record/snapshot/transaction ownership are complete. Current priority is module/test separation; history is paused. Command dispatch/configurable bindings remain incomplete.
+- applyEdit returns metadata with mapPos; live recording/undo/redo/revisions remain absent. EditRecord preparation is not connected to it.
 - Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
 - Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
 - Borrowed input slices must not be used after replacement frees original storage.
@@ -136,4 +175,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Latest tests passed on 22 October 2026. Loading edge coverage and atomic startup Editor.open are complete. EditResult has inserted_end and callers are updated. Next: add original edit boundaries and a pure position-mapping method, test its boundary affinity, then migrate callers. Check checkout and tests before continuing; give the task briefly, with extra hints/code only on request.
+Current priority is shrinking Editor via module/test separation, not history. Latest suite passed on 22 November 2026 after moving w/W newline-boundary tests to Motions. Next candidate is specific detailed e/E and b/B traversal tests, keeping editor integration coverage. Inspect current checkout and names before guiding the next small step. Both documents were refreshed at the user's request; no source change accompanies this documentation update.
