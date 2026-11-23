@@ -225,6 +225,38 @@ pub fn selWordEnd(buffer: *const Buffer, current: Selection, extend: bool, kind:
     return .{ .anchor = anchor, .head = previous };
 }
 
+test "selWordEnd includes the starting byte and skips initial blank lines" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "alpha\n\n    beta ");
+    var current: Selection = .{ .anchor = .{ .col = 2 }, .head = .{ .col = 2 } };
+    const expected = [_][]const u8{ "pha", "    beta" };
+    for (expected) |word| {
+        const next = selWordEnd(&buf, current, false, .short);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+}
+
+test "selWordEnd long words preserve punctuation and newline boundaries" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    var current: Selection = .{};
+    const expected = [_][]const u8{ "pub", " const", " Mode", " =", " enum", " {", "    normal,", "    insert,", "    select,", "    goto,", " //", " minor" };
+    for (expected) |word| {
+        const next = selWordEnd(&buf, current, false, .long);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+}
+
 /// Calculate one b/B selection toward the previous short/long word start.
 /// Cross initial line ends and stop at subsequent word/newline boundaries.
 /// With extend, retain current.anchor; otherwise calculate a fresh anchor,

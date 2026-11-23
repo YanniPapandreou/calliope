@@ -1378,17 +1378,6 @@ test "e selects successive word ends" {
     }
 }
 
-test "e from within a word includes the cursor and skips initial blank lines" {
-    var editor = try initTestEditor("alpha\n\n    beta ");
-    defer editor.deinit();
-    editor.moveTo(.{ .col = 2 }, false);
-    const expected = [_][]const u8{ "pha", "    beta" };
-    for (expected) |word| {
-        editor.wordEnd(false, 1, .short);
-        try expectSelectedText(&editor, word);
-    }
-}
-
 test "repeated e in select mode selects multiple words" {
     var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
@@ -1408,17 +1397,6 @@ test "E includes punctuation within a long word" {
 
     try expectSelectedText(&editor, "foo.bar(x)");
     try std.testing.expectEqualDeep(Pos{ .col = 9 }, editor.sel.head);
-}
-
-test "E separates punctuation and indentation at newline boundaries" {
-    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
-    defer editor.deinit();
-
-    const expected = [_][]const u8{ "pub", " const", " Mode", " =", " enum", " {", "    normal,", "    insert,", "    select,", "    goto,", " //", " minor" };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'E' });
-        try expectSelectedText(&editor, word);
-    }
 }
 
 test "repeated E in select mode selects multiple words including punctuation" {
