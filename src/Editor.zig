@@ -1425,27 +1425,6 @@ fn wordBackward(self: *Editor, extend: bool, count: usize, kind: Motions.WordKin
     for (0..count) |_| self.wordBackwardOnce(extend, kind);
 }
 
-test "b separates words indentation and punctuation" {
-    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
-    defer editor.deinit();
-    // Start on the comma after goto, as in the Helix portion of the cast.
-    editor.moveTo(.{ .row = 4, .col = 8 }, false);
-
-    const expected = [_][]const u8{
-        "goto",   "    ", ",",     "select", "    ", ",",
-        "insert", "    ", ",",     "normal", "    ", "{",
-        "enum ",  "= ",   "Mode ", "const ", "pub ",
-    };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'b' });
-        try expectSelectedText(&editor, word);
-        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
-    }
-    const at_start = editor.sel;
-    editor.wordBackward(false, 1, .short);
-    try std.testing.expectEqualDeep(at_start, editor.sel);
-}
-
 test "b from within a word includes the cursor and skips initial blank lines" {
     var editor = try initTestEditor("alpha\n\n    beta");
     defer editor.deinit();
@@ -1479,26 +1458,6 @@ test "B includes punctuation within a long word" {
 
     try expectSelectedText(&editor, "foo.bar(x)");
     try std.testing.expectEqualDeep(Pos{ .col = 0 }, editor.sel.head);
-}
-
-test "B separates words indentation and punctuation" {
-    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
-    defer editor.deinit();
-    // Start on the comma after goto, as in the Helix portion of the cast.
-    editor.moveTo(.{ .row = 4, .col = 8 }, false);
-
-    const expected = [_][]const u8{
-        "goto,", "    ", "select,", "    ",   "insert,", "    ", "normal,", "    ", "{",
-        "enum ", "= ",   "Mode ",   "const ", "pub ",
-    };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'B' });
-        try expectSelectedText(&editor, word);
-        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
-    }
-    const at_start = editor.sel;
-    editor.wordBackward(false, 1, .long);
-    try std.testing.expectEqualDeep(at_start, editor.sel);
 }
 
 test "B from within a word includes the cursor and skips initial blank lines" {

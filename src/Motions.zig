@@ -293,6 +293,47 @@ pub fn selWordBackward(buffer: *const Buffer, current: Selection, extend: bool, 
     return .{ .anchor = anchor, .head = previous };
 }
 
+test "selWordBackward short words separate indentation and punctuation" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    var current: Selection = .{ .anchor = .{ .row = 4, .col = 8 }, .head = .{ .row = 4, .col = 8 } };
+    const expected = [_][]const u8{
+        "goto",   "    ", ",",     "select", "    ", ",",
+        "insert", "    ", ",",     "normal", "    ", "{",
+        "enum ",  "= ",   "Mode ", "const ", "pub ",
+    };
+    for (expected) |word| {
+        const next = selWordBackward(&buf, current, false, .short);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+    try std.testing.expect(selWordBackward(&buf, current, false, .short) == null);
+}
+
+test "selWordBackward long words group punctuation and preserve newline boundaries" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
+    var current: Selection = .{ .anchor = .{ .row = 4, .col = 8 }, .head = .{ .row = 4, .col = 8 } };
+    const expected = [_][]const u8{
+        "goto,", "    ", "select,", "    ",   "insert,", "    ", "normal,", "    ", "{",
+        "enum ", "= ",   "Mode ",   "const ", "pub ",
+    };
+    for (expected) |word| {
+        const next = selWordBackward(&buf, current, false, .long);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+    try std.testing.expect(selWordBackward(&buf, current, false, .long) == null);
+}
+
 /// Expand the selected rows to whole-line bounds, returning a forward selection.
 /// If the anchor already starts the earliest selected row and the head-side
 /// bound reaches the last selected line end, include one more row when available.
