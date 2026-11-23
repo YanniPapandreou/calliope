@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 22 November 2026.
+Updated: 23 November 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 22 November 2026 after moving both w/W newline-boundary tests into Motions. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
+- Latest `zig build test`: passed on 23 November 2026 after reviewing both direct backward-word traversal tests. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -145,9 +145,22 @@ The w/W tests use Buffer and current Selection, repeatedly call selWordForward w
 
 In Editor, retain two forward X keybinding tests with explicit normal/select mode-preservation assertions, four Alt-x mode/direction integration tests and helper, word count/select-mode/goal/status integration tests, and representative full workflows.
 
+### Completed on 23 November: e/E and b/B direct tests
+
+User migrated these tests to Motions and the assistant reviewed them:
+
+- `selWordEnd includes the starting byte and skips initial blank lines`: uses `alpha\n\n    beta `, collapsed selection at column 2; expected successive short selections `pha`, then `    beta`.
+- `selWordEnd long words preserve punctuation and newline boundaries`: preserves the previous E newline-boundary sequence. A spelling error in the name and silent-null handling were flagged; user reported correcting them.
+- `selWordBackward short words separate indentation and punctuation`: starts collapsed at row 4/column 8, uses original short-word expected sequence.
+- `selWordBackward long words group punctuation and preserve newline boundaries`: same start and original long-word expected sequence.
+
+Backward tests explicitly assert non-null at each expected step and null after reaching buffer start. Selected slices are freed each iteration. Current suite passes. No motion implementation changed during these test migrations.
+
+The user asked about standardizing sel* return types. Keep the intentional distinction for now: word functions return ?Selection (null means no traversal result), line calculators return Selection (unchanged can be a valid outcome). Null preserves selection AND goal_col in editor wrappers; returning the original selection and assigning its head column could change goal_col. Do not infer traversal success by comparing selections. A shared richer result was discussed but not adopted.
+
 ## Immediate next task
 
-Continue moving detailed e/E and b/B traversal cases into Motions with Buffer/Selection-based direct calls, preserving expected sequences and both relevant word kinds. Inspect current names/source first and name specific tests; do not say only "move the word tests". Retain representative keypress, count, selection-extension, goal/status and mode tests in Editor. The user has not authorized this next migration yet; explain it briefly and let them attempt it unless they ask you to implement it.
+Next candidate: move `b from within a word includes the cursor and skips initial blank lines` and `B from within a word includes the cursor and skips initial blank lines` into direct Motions tests, preserving starting coordinates/expected text and using short/long kinds. Inspect source before giving exact instructions. Keep `repeated b in select mode after w undoes selections`, its B/W counterpart, and `B includes punctuation within a long word` in Editor as integration coverage. The user has not started or authorized this next migration yet; briefly propose it and let them write it unless asked to implement.
 
 History work remains paused. When explicitly resumed, next ownership step is History.zig undo/redo ArrayList(Transaction), clear/deinit and reuse/leak tests, separate from live recording/replay. Transaction.deinit may need pub visibility for that future use. No history methods have been integrated into applyEdit.
 
@@ -175,4 +188,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Current priority is shrinking Editor via module/test separation, not history. Latest suite passed on 22 November 2026 after moving w/W newline-boundary tests to Motions. Next candidate is specific detailed e/E and b/B traversal tests, keeping editor integration coverage. Inspect current checkout and names before guiding the next small step. Both documents were refreshed at the user's request; no source change accompanies this documentation update.
+Current priority is module/test separation; history remains explicitly paused. Latest suite passed on 23 November 2026 after reviewing b/B direct traversal sequences. e/E and b/B boundary test migrations are complete. Next candidates are the two backward within-word/blank-line tests, while retaining select-mode and representative binding coverage in Editor. Inspect current checkout and exact names before giving one brief task. This documentation update changes no source and does not commit or push anything.

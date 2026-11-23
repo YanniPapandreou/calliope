@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 22 November 2026
+## Implementation progress — 23 November 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 22 November 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 23 November 2026.
 
 Implemented:
 
@@ -49,7 +49,18 @@ EditorView contains rendering and scrolling helpers with a small Editor.draw wra
 
 Focused tests now in Motions: the shrink partial-edge table, single-line unchanged case, two-partial-lines collapse case, direction/idempotence extension coverage, and both w/W punctuation/indentation newline-boundary sequences. Editor retains normal/select X and Alt-x integration tests (including shrink direction coverage), word count/select-mode and representative binding tests. The extension helper preserves direction; selLineOnce intentionally produces a forward selection. All tests passed on the latest run.
 
-Next small task: continue moving detailed word-calculation tests for e/E and b/B into Motions, following the direct Buffer/Selection pattern used for w/W. Retain representative keybinding/count/select-mode/goal/status integration coverage in Editor. Inspect exact current test names before proposing or moving them. Continue extraction incrementally; do not resume history unless the user asks.
+Additional focused tests migrated on 23 November:
+
+- `selWordEnd includes the starting byte and skips initial blank lines` (short words, starting at column 2).
+- `selWordEnd long words preserve punctuation and newline boundaries`.
+- `selWordBackward short words separate indentation and punctuation`.
+- `selWordBackward long words group punctuation and preserve newline boundaries`.
+
+These use Buffer/Selection directly, require non-null results during expected traversal, and copy/free selected text for comparison. Both backward sequences additionally assert null at buffer start. Editor retains successive-e goal-column coverage, select-mode/count tests, representative uppercase binding tests, and backward within-word/blank-line cases. Implementations are unchanged and the suite passes.
+
+Return contracts remain intentionally different: word traversals return ?Selection because they may produce no result; line-selection calculators always return Selection (possibly unchanged). Do not replace null with the original selection during this extraction: editor wrappers only update goal_col when a result exists. A successful identical selection must not be conflated with no traversal.
+
+Next candidate: move the remaining short/long backward within-word/blank-line calculation tests into Motions, while retaining select-mode reversal and representative B keybinding integration coverage. Inspect exact source/test names first and propose one small migration. Module reduction remains the priority; do not resume history unless the user asks.
 
 Remaining: focused test/module separation; History stack ownership and recording/replay; command dispatch/configurable bindings; transaction/revision-based dirty tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
@@ -233,4 +244,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 22 November 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 23 November 2026. This does not mean the remaining acceptance criteria are complete.
