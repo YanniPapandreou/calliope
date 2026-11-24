@@ -858,17 +858,67 @@ fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
         self.mode = .select;
     }
     if (key.matches('g', .{})) {
-        self.moveTo(.{ .row = 0, .col = 0 }, extend);
+        self.gotoFileStart(extend);
     } else if (key.matches('e', .{})) {
-        const row = self.buffer.fileLineCount() - 1;
-        self.moveTo(.{ .row = row, .col = 0 }, extend);
+        self.gotoFileEnd(extend);
     } else if (key.matches('h', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, extend);
+        self.gotoLineStart(extend);
     } else if (key.matches('l', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, extend);
+        self.gotoLineEnd(extend);
     } else if (key.matches('s', .{})) {
-        self.moveTo(.{ .row = self.sel.head.row, .col = Motions.firstNonBlank(&self.buffer, self.sel.head.row) }, extend);
+        self.gotoFirstNonBlank(extend);
     }
+}
+
+/// Move to the beginning of the document, extending the selection when requested.
+fn gotoFileStart(self: *Editor, extend: bool) void {
+    self.moveTo(.{ .row = 0, .col = 0 }, extend);
+}
+
+/// Move to the first non-trailing line of the document, extending when requested.
+fn gotoFileEnd(self: *Editor, extend: bool) void {
+    self.moveTo(.{ .row = self.buffer.fileLineCount() - 1, .col = 0 }, extend);
+}
+
+/// Move to the beginning of the current line, extending when requested.
+fn gotoLineStart(self: *Editor, extend: bool) void {
+    self.moveTo(.{ .row = self.sel.head.row, .col = 0 }, extend);
+}
+
+/// Move to the end of the current line, extending when requested.
+fn gotoLineEnd(self: *Editor, extend: bool) void {
+    self.moveTo(.{ .row = self.sel.head.row, .col = self.buffer.lineLen(self.sel.head.row) }, extend);
+}
+
+/// Move to the first non-blank byte of the current line, extending when requested.
+fn gotoFirstNonBlank(self: *Editor, extend: bool) void {
+    self.moveTo(.{ .row = self.sel.head.row, .col = Motions.firstNonBlank(&self.buffer, self.sel.head.row) }, extend);
+}
+
+test "goto commands move to semantic targets" {
+    var editor = try initTestEditor("  alpha\nbeta");
+    defer editor.deinit();
+
+    editor.gotoFileStart(false);
+    try std.testing.expectEqualDeep(Pos{ .row = 0, .col = 0 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+
+    editor.gotoFileEnd(false);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 0 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+
+    editor.gotoLineEnd(false);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 4 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+
+    editor.gotoLineStart(false);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 0 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+
+    editor.moveTo(.{ .row = 0, .col = 0 }, false);
+    editor.gotoFirstNonBlank(false);
+    try std.testing.expectEqualDeep(Pos{ .row = 0, .col = 2 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
 }
 
 test "ge handles empty last lines and nonempty last lines" {
