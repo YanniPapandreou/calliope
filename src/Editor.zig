@@ -445,7 +445,7 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
 }
 
-test "_ trims whitespace from selection" {
+test "_ invokes selection trim" {
     var editor: Editor = .{
         .alloc = std.testing.allocator,
         .io = undefined,
@@ -462,27 +462,6 @@ test "_ trims whitespace from selection" {
 
     try std.testing.expectEqualDeep(Pos{ .col = 2 }, editor.sel.anchor);
     try std.testing.expectEqualDeep(Pos{ .col = 6 }, editor.sel.head);
-    try std.testing.expectEqualStrings("  hello  ", editor.buffer.line(0));
-}
-
-test "_ collapses selection of just whitespace to a single space located at head" {
-    var editor: Editor = .{
-        .alloc = std.testing.allocator,
-        .io = undefined,
-        .buffer = try .init(std.testing.allocator),
-        .sel = .{
-            .anchor = .{ .col = 0 },
-            .head = .{ .col = 8 },
-        },
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "         ");
-
-    try simulateKeySequence(&editor, "_");
-
-    try std.testing.expectEqualDeep(Pos{ .col = 8 }, editor.sel.anchor);
-    try std.testing.expectEqualDeep(Pos{ .col = 8 }, editor.sel.head);
-    try std.testing.expectEqualStrings("         ", editor.buffer.line(0));
 }
 
 test "i in select mode preserves the range with the cursor at its beginning" {

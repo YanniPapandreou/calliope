@@ -80,3 +80,25 @@ pub fn trim(self: *Selection, buffer: *const Buffer) void {
         self.head = hi;
     }
 }
+
+test "Selection.trim removes surrounding whitespace" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "  hello  ");
+    var sel: Selection = .{ .anchor = .{ .col = 0 }, .head = .{ .col = 8 } };
+    const expected: Selection = .{ .anchor = .{ .col = 2 }, .head = .{ .col = 6 } };
+    sel.trim(&buf);
+    try std.testing.expectEqualDeep(expected, sel);
+    try std.testing.expectEqualStrings("  hello  ", buf.line(0));
+}
+
+test "Selection.trim collapses all-whitespace selection at head" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "         ");
+    var sel: Selection = .{ .anchor = .{ .col = 0 }, .head = .{ .col = 8 } };
+    const expected: Selection = .{ .anchor = .{ .col = 8 }, .head = .{ .col = 8 } };
+    sel.trim(&buf);
+    try std.testing.expectEqualDeep(expected, sel);
+    try std.testing.expectEqualStrings("         ", buf.line(0));
+}
