@@ -1425,17 +1425,6 @@ fn wordBackward(self: *Editor, extend: bool, count: usize, kind: Motions.WordKin
     for (0..count) |_| self.wordBackwardOnce(extend, kind);
 }
 
-test "b from within a word includes the cursor and skips initial blank lines" {
-    var editor = try initTestEditor("alpha\n\n    beta");
-    defer editor.deinit();
-    editor.moveTo(.{ .row = 2, .col = 6 }, false);
-    const expected = [_][]const u8{ "bet", "    ", "alpha" };
-    for (expected) |word| {
-        editor.wordBackward(false, 1, .short);
-        try expectSelectedText(&editor, word);
-    }
-}
-
 test "repeated b in select mode after w undoes selections" {
     var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
@@ -1458,17 +1447,6 @@ test "B includes punctuation within a long word" {
 
     try expectSelectedText(&editor, "foo.bar(x)");
     try std.testing.expectEqualDeep(Pos{ .col = 0 }, editor.sel.head);
-}
-
-test "B from within a word includes the cursor and skips initial blank lines" {
-    var editor = try initTestEditor("alpha\n\n    beta");
-    defer editor.deinit();
-    editor.moveTo(.{ .row = 2, .col = 6 }, false);
-    const expected = [_][]const u8{ "bet", "    ", "alpha" };
-    for (expected) |word| {
-        editor.wordBackward(false, 1, .long);
-        try expectSelectedText(&editor, word);
-    }
 }
 
 test "repeated B in select mode after W undoes selections" {

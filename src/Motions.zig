@@ -334,6 +334,38 @@ test "selWordBackward long words group punctuation and preserve newline boundari
     try std.testing.expect(selWordBackward(&buf, current, false, .long) == null);
 }
 
+test "selWordBackward short words include cursor and skip initial blank lines" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "alpha\n\n    beta");
+    var current: Selection = .{ .anchor = .{ .row = 2, .col = 6 }, .head = .{ .row = 2, .col = 6 } };
+    const expected = [_][]const u8{ "bet", "    ", "alpha" };
+    for (expected) |word| {
+        const next = selWordBackward(&buf, current, false, .short);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+}
+
+test "selWordBackward long words include cursor and skip initial blank lines" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+    _ = try buf.insertText(.{}, "alpha\n\n    beta");
+    var current: Selection = .{ .anchor = .{ .row = 2, .col = 6 }, .head = .{ .row = 2, .col = 6 } };
+    const expected = [_][]const u8{ "bet", "    ", "alpha" };
+    for (expected) |word| {
+        const next = selWordBackward(&buf, current, false, .long);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+}
+
 /// Expand the selected rows to whole-line bounds, returning a forward selection.
 /// If the anchor already starts the earliest selected row and the head-side
 /// bound reaches the last selected line end, include one more row when available.
