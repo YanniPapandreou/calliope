@@ -252,9 +252,7 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
     }
     // trim whitespace from selections
     else if (key.matches('_', .{})) {
-        self.status.clearRetainingCapacity();
-        self.sel.trim(&self.buffer);
-        self.goal_col = self.sel.head.col;
+        self.trimSelection();
     }
     // Changes
     else if (key.matches('d', .{})) {
@@ -379,9 +377,7 @@ fn selectKey(self: *Editor, key: vaxis.Key) !void {
     }
     // trim whitespace from selections
     else if (key.matches('_', .{})) {
-        self.status.clearRetainingCapacity();
-        self.sel.trim(&self.buffer);
-        self.goal_col = self.sel.head.col;
+        self.trimSelection();
     }
     // changes
     else if (key.matches('d', .{})) {
@@ -1498,6 +1494,13 @@ test "repeated B in select mode after W undoes selections" {
     // press `B` 4 times
     for (0..4) |_| try editor.handleKey(.{ .codepoint = 'B' });
     try expectSelectedText(&editor, expected);
+}
+
+/// Trim whitespace from the selection and update editor cursor state.
+fn trimSelection(self: *Editor) void {
+    self.status.clearRetainingCapacity();
+    self.sel.trim(&self.buffer);
+    self.goal_col = self.sel.head.col;
 }
 
 // ---------------------------------------------------------------------------
