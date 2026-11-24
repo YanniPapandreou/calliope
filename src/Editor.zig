@@ -460,6 +460,24 @@ test "_ invokes selection trim" {
     try std.testing.expectEqualDeep(Pos{ .col = 6 }, editor.sel.head);
 }
 
+test "trimSelection clears status and updates goal column" {
+    var editor = try initTestEditor("  hello  ");
+    defer editor.deinit();
+    editor.sel = .{
+        .anchor = .{ .col = 0 },
+        .head = .{ .col = 8 },
+    };
+    editor.goal_col = 8;
+    try editor.status.appendSlice(editor.alloc, "status");
+
+    editor.trimSelection();
+
+    try std.testing.expectEqualDeep(Pos{ .col = 2 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 6 }, editor.sel.head);
+    try std.testing.expectEqual(@as(usize, 6), editor.goal_col);
+    try std.testing.expectEqual(@as(usize, 0), editor.status.items.len);
+}
+
 test "i in select mode preserves the range with the cursor at its beginning" {
     for ([_]bool{ false, true }) |reverse| {
         var editor: Editor = .{
