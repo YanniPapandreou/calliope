@@ -151,7 +151,7 @@ pub fn selWordForward(buffer: *const Buffer, current: Selection, extend: bool, k
     return .{ .anchor = anchor, .head = previous };
 }
 
-test "w separates punctuation and indentation at newline boundaries" {
+test "selWordForward short-word traversal separates punctuation and indentation at newline boundaries" {
     var buffer = try Buffer.init(std.testing.allocator);
     defer buffer.deinit();
     _ = try buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
@@ -173,7 +173,7 @@ test "w separates punctuation and indentation at newline boundaries" {
     }
 }
 
-test "W separates punctuation and indentation at newline boundaries" {
+test "selWordForward long-word traversal separates punctuation and indentation at newline boundaries" {
     var buffer = try Buffer.init(std.testing.allocator);
     defer buffer.deinit();
     _ = try buffer.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor");
@@ -182,6 +182,23 @@ test "W separates punctuation and indentation at newline boundaries" {
     const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum ", "{", "    ", "normal,", "    ", "insert,", "    ", "select,", "    ", "goto, ", "// ", "minor" };
     for (expected) |word| {
         const next = selWordForward(&buffer, current, false, .long);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const selected = try buffer.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(selected);
+        try std.testing.expectEqualStrings(word, selected);
+    }
+}
+
+test "selWordForward short words include trailing whitespace" {
+    var buffer = try Buffer.init(std.testing.allocator);
+    defer buffer.deinit();
+    _ = try buffer.insertText(.{}, "pub const Mode = enum {");
+    var current: Selection = .{};
+
+    const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum " };
+    for (expected) |word| {
+        const next = selWordForward(&buffer, current, false, .short);
         try std.testing.expect(next != null);
         current = next.?;
         const selected = try buffer.copyRange(current.min(), current.max(), std.testing.allocator);

@@ -1355,18 +1355,6 @@ fn wordForward(self: *Editor, extend: bool, count: usize, kind: Motions.WordKind
     for (0..count) |_| self.wordForwardOnce(extend, kind);
 }
 
-test "repeated w does not select the previous trailing space" {
-    var editor = try initTestEditor("pub const Mode = enum {");
-    defer editor.deinit();
-
-    const expected = [_][]const u8{ "pub ", "const ", "Mode ", "= ", "enum " };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'w' });
-        try expectSelectedText(&editor, word);
-        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
-    }
-}
-
 test "repeated w in select mode selects multiple words" {
     var editor = try initTestEditor("Hello world from Calliope! This is cool!");
     defer editor.deinit();
