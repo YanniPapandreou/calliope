@@ -919,6 +919,15 @@ test "goto commands move to semantic targets" {
     editor.gotoFirstNonBlank(false);
     try std.testing.expectEqualDeep(Pos{ .row = 0, .col = 2 }, editor.sel.head);
     try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+
+    editor.sel = .{
+        .anchor = .{ .row = 0, .col = 1 },
+        .head = .{ .row = 1, .col = 0 },
+    };
+    editor.gotoLineEnd(true);
+    try std.testing.expectEqualDeep(Pos{ .row = 0, .col = 1 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .row = 1, .col = 4 }, editor.sel.head);
+    try std.testing.expectEqual(@as(usize, 4), editor.goal_col);
 }
 
 test "ge handles empty last lines and nonempty last lines" {
