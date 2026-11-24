@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 23 November 2026.
+Updated: 24 November 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 23 November 2026 after reviewing both direct backward-word traversal tests. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
+- Latest `zig build test`: passed on 24 November 2026. This was a documentation-only checkpoint after source review; no source changed. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -158,9 +158,11 @@ Backward tests explicitly assert non-null at each expected step and null after r
 
 The user asked about standardizing sel* return types. Keep the intentional distinction for now: word functions return ?Selection (null means no traversal result), line calculators return Selection (unchanged can be a valid outcome). Null preserves selection AND goal_col in editor wrappers; returning the original selection and assigning its head column could change goal_col. Do not infer traversal success by comparing selections. A shared richer result was discussed but not adopted.
 
-## Immediate next task
+## 24 November checkpoint and immediate next task
 
-Next candidate: move `b from within a word includes the cursor and skips initial blank lines` and `B from within a word includes the cursor and skips initial blank lines` into direct Motions tests, preserving starting coordinates/expected text and using short/long kinds. Inspect source before giving exact instructions. Keep `repeated b in select mode after w undoes selections`, its B/W counterpart, and `B includes punctuation within a long word` in Editor as integration coverage. The user has not started or authorized this next migration yet; briefly propose it and let them write it unless asked to implement.
+Source review confirmed that the direct e/E and b/B traversal tests are already in `Motions.zig`; the previous immediate task proposing the b/B migration was stale. `zig build test` passed with Zig 0.16.0. No source changed during this checkpoint.
+
+Next candidate: move `repeated w does not select the previous trailing space` into a direct `Motions.selWordForward` test. Preserve its input and expected sequence, but assert non-null selections and copied selected text directly from Buffer. Keep `repeated w in select mode selects multiple words`, its W counterpart, and representative uppercase binding tests in Editor as integration coverage. Briefly propose this one migration and let the user write it unless asked to implement.
 
 History work remains paused. When explicitly resumed, next ownership step is History.zig undo/redo ArrayList(Transaction), clear/deinit and reuse/leak tests, separate from live recording/replay. Transaction.deinit may need pub visibility for that future use. No history methods have been integrated into applyEdit.
 
@@ -188,4 +190,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Current priority is module/test separation; history remains explicitly paused. Latest suite passed on 23 November 2026 after reviewing b/B direct traversal sequences. e/E and b/B boundary test migrations are complete. Next candidates are the two backward within-word/blank-line tests, while retaining select-mode and representative binding coverage in Editor. Inspect current checkout and exact names before giving one brief task. This documentation update changes no source and does not commit or push anything.
+Current priority is module/test separation; history remains explicitly paused. Latest suite passed on 24 November 2026 during a documentation-only checkpoint. Direct e/E and b/B traversal migrations are complete. Next candidate: migrate `repeated w does not select the previous trailing space` to Motions, retaining select-mode and representative binding coverage in Editor. Inspect the current checkout before giving one brief task. This documentation update changes no source and does not commit or push anything.
