@@ -23,6 +23,7 @@ const EditorSnapshot = @import("EditorSnapshot.zig");
 const EditorView = @import("EditorView.zig");
 const AutoPair = @import("AutoPair.zig");
 const Motions = @import("Motions.zig");
+const CommandParser = @import("CommandParser.zig");
 
 /// The editor state and operations defined by this module.
 const Editor = @This();
@@ -985,43 +986,52 @@ fn commandKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
 /// Execute a file, quit, or line-number command from the command line.
 fn runCommand(self: *Editor, extend: bool) !void {
     self.status.clearRetainingCapacity();
-    var it = std.mem.tokenizeScalar(u8, self.cmd.items, ' ');
-    const name = it.next() orelse return;
-    const arg = it.next();
+    const command = CommandParser.parse(self.cmd.items);
 
-    if (std.mem.eql(u8, name, "q")) {
-        if (self.buffer.modified) {
-            try self.setStatus("unsaved changes (use :q! to discard)", .{});
-        } else {
+    switch (command) {
+        .quit => {
+            if (self.buffer.modified) {
+                try self.setStatus("unsaved changes (use :q! to discard)", .{});
+            } else {
+                self.should_quit = true;
+            }
+        },
+        .force_quit => {
             self.should_quit = true;
-        }
-    } else if (std.mem.eql(u8, name, "q!")) {
-        self.should_quit = true;
-    } else if (std.mem.eql(u8, name, "w") or std.mem.eql(u8, name, "wq")) {
-        if (arg) |path| try self.buffer.setPath(path);
-        const written = self.buffer.save(self.io) catch |err| switch (err) {
-            error.NoFileName => {
-                try self.setStatus("no file name (use :w <path>)", .{});
-                return;
-            },
-            else => return err,
-        };
-        try self.setStatus("\"{s}\" {d} bytes written", .{ self.buffer.path.?, written });
-        if (std.mem.eql(u8, name, "wq")) self.should_quit = true;
-    } else {
-        // check if command is an integer
-        const line_num = std.fmt.parseInt(usize, name, 10) catch {
-            try self.setStatus("unknown command: {s}", .{name});
-            return;
-        };
-        const goto_line = if (line_num < self.buffer.lineCount())
-            line_num - 1
-        else if (line_num == self.buffer.lineCount())
-            self.buffer.lineCount() - 2
-        else
-            self.buffer.lineCount() - 2;
-        self.moveTo(.{ .row = goto_line, .col = 0 }, extend);
+        },
+        .write => |maybe_path| _ = try self.saveCommand(maybe_path),
+        .write_quit => |maybe_path| {
+            if (try self.saveCommand(maybe_path)) {
+                self.should_quit = true;
+            }
+        },
+        .goto_line_num => |line_num| {
+            const goto_line = if (line_num < self.buffer.lineCount())
+                line_num - 1
+            else
+                self.buffer.lineCount() - 2;
+            self.moveTo(.{ .row = goto_line, .col = 0 }, extend);
+        },
+        .unknown => {
+            try self.setStatus("unknown command: {s}", .{self.cmd.items});
+        },
     }
+}
+
+/// Save the buffer, optionally setting its path first; report whether saving occurred.
+fn saveCommand(self: *Editor, maybe_path: ?[]const u8) !bool {
+    if (maybe_path) |path| {
+        try self.buffer.setPath(path);
+    }
+    const written = self.buffer.save(self.io) catch |err| switch (err) {
+        error.NoFileName => {
+            try self.setStatus("no file name (use :w <path>)", .{});
+            return false;
+        },
+        else => return err,
+    };
+    try self.setStatus("\"{s}\" {d} bytes written", .{ self.buffer.path.?, written });
+    return true;
 }
 
 /// Enter normal mode and collapse the selection to its head.

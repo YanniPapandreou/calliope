@@ -127,6 +127,7 @@ Current module layout:
 - EditorView.zig: rendering, ASCII/grapheme helpers and scrolling. Imports Editor; Editor.draw delegates. Zig mutual imports compile here. Scrolling takes *Editor; read-only draw helpers take *const Editor. Circular import is intentional for this initial extraction, not an accidental dependency between stored structs. Full build/test passed when reviewed.
 - AutoPair.zig: pair table and read-only autoPairClosing/backspaceEnd taking explicit Buffer/positions. Inclusive backspace endpoint contract retained. Editor performs atomic edits and state updates. Module/helper docs added; build/test passed.
 - Motions.zig: horizontal helpers; posVertical row clamping (column intentionally unclamped, caller moveTo handles it); word classification and selWordForward/selWordEnd/selWordBackward; firstNonBlank; selLineOnce; selExtendToLineBounds; selShrinkToLineBounds. These read Buffer and return positions/selections. Editor wrappers clear status, apply results, preserve/update goal as before, and repeat counts. All three word families extracted; no known incomplete references remain.
+- CommandParser.zig: pure, allocation-free parsing of command-line bytes into a typed `Command` union. Write and write-quit variants borrow an optional path slice from their input, so execution must remain synchronous. It recognizes `q`, `q!`, `w`, `wq`, and numeric line targets. Unsupported forms, including `w!` and commands with arguments other than `w`/`wq`, intentionally parse as unknown for now.
 
 Line-selection extraction preserves original behavior: selLineOnce returns forward selection; extend/shrink preserve direction. Extend/shrink Editor wrappers do not change goal_col. Shrink uses original boundary logic, including collapsed column-zero outcome for two partial lines; this was an extraction, not a redesign. Existing unsigned `hi.row - 1 >= 0` guard remains as original code; broader arithmetic cleanup was not part of migration.
 
@@ -166,9 +167,13 @@ The user asked about standardizing sel* return types. Keep the intentional disti
 
 `zig build test` passed with Zig 0.16.0 after these migrations.
 
+## Command-parser extraction completed on 25 November
+
+`Editor.runCommand` now switches over `CommandParser.parse(self.cmd.items)` instead of tokenizing and comparing command strings itself. `saveCommand` centralizes optional path setup, saving, and success status. It returns false after a missing-filename status, so `wq` sets `should_quit` only after a successful save. Direct `CommandParser` tests cover supported command forms, optional paths, numeric targets, and unknown `w!`; `zig build test` passes after integration.
+
 ## Immediate next task
 
-Inspect the remaining `Editor.zig` tests before proposing another extraction. The obvious pure Motion tests are now in Motions; retain integration tests that exercise mode, counts, status, key dispatch, selection policy, or `goal_col`. Do not resume history work.
+Add one direct Editor test for `wq` without a filename. Populate `editor.cmd` with `wq`, call `runCommand(false)`, and assert the missing-filename status plus `should_quit == false`. This protects the new `saveCommand` boolean contract. Do not resume history work.
 
 History work remains paused. When explicitly resumed, next ownership step is History.zig undo/redo ArrayList(Transaction), clear/deinit and reuse/leak tests, separate from live recording/replay. Transaction.deinit may need pub visibility for that future use. No history methods have been integrated into applyEdit.
 

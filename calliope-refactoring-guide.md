@@ -43,7 +43,7 @@ Implemented:
 
 ### Current focus: module separation (history paused at user request)
 
-Extracted modules: Pos, Mode, Selection, EditResult, EditRecord, EditorSnapshot, Transaction, EditorView, AutoPair, and Motions. No editor_types wrapper remains. Mode is a named enum exported from Mode.zig; the others use file-as-struct/module patterns as appropriate. Selection may depend on Buffer, while Buffer depends only on Pos, avoiding the earlier shared-types cycle.
+Extracted modules: Pos, Mode, Selection, EditResult, EditRecord, EditorSnapshot, Transaction, EditorView, AutoPair, Motions, and CommandParser. No editor_types wrapper remains. Mode is a named enum exported from Mode.zig; the others use file-as-struct/module patterns as appropriate. Selection may depend on Buffer, while Buffer depends only on Pos, avoiding the earlier shared-types cycle.
 
 EditorView contains rendering and scrolling helpers with a small Editor.draw wrapper. It imports Editor and updates scroll offsets; draw-only helpers accept a const editor. AutoPair contains read-only insertion/backspace pair rules taking Buffer and explicit positions. Motions contains horizontal/vertical calculations, word classification and w/W/e/E/b/B selection calculations, firstNonBlank, whole-line selection, extending and shrinking to line bounds. Editor retains command/count wrappers, status changes, applying results, and goal/mode policy. posVertical clamps rows only; Editor.moveTo clamps its returned column while preserving the original goal.
 
@@ -67,6 +67,8 @@ Additional focused test migrations on 25 November:
 - `e selects successive word ends` was split: `selWordEnd short words select successive word ends` owns the direct traversal sequence in Motions, while `wordEndOnce updates goal column` remains in Editor for the `goal_col` wrapper policy.
 
 `zig build test` passes after these migrations. Next: inspect the remaining Editor tests before choosing another extraction; the obvious pure Motion tests have now moved. Module reduction remains the priority; do not resume history unless the user asks.
+
+Command parsing is now separated into `CommandParser.zig`. Its typed `Command` union represents `q`, `q!`, `w`/`wq` with an optional borrowed path, numeric line targets, and unknown input. `runCommand` parses `self.cmd.items` once and switches over that result. Unsupported forms such as `w!`, and commands with arguments other than `w`/`wq`, intentionally parse as unknown for now. `saveCommand` centralizes the shared path/save/status flow and returns whether saving occurred, so `wq` does not quit after a missing-filename status. Direct parser tests cover supported forms, a numeric target, and `w!`; no dedicated command-execution regression tests have been added yet.
 
 Remaining: focused test/module separation; History stack ownership and recording/replay; command dispatch/configurable bindings; transaction/revision-based dirty tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
