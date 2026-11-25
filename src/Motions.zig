@@ -79,6 +79,28 @@ pub fn posVertical(buffer: *const Buffer, from: Pos, delta: isize, goal_col: usi
     return .{ .row = row, .col = goal_col };
 }
 
+/// Return the start of the final non-trailing line in the buffer.
+pub fn posFileEnd(buffer: *const Buffer) Pos {
+    return .{ .row = buffer.fileLineCount() - 1, .col = 0 };
+}
+
+test "posFileEnd handles empty and nonempty last lines" {
+    const cases = [_]struct { text: []const u8, expected: Pos }{
+        .{ .text = "", .expected = .{} },
+        .{ .text = "}\n", .expected = .{} },
+        .{ .text = "}\n\n", .expected = .{ .row = 1 } },
+        .{ .text = "alpha", .expected = .{} },
+        .{ .text = "alpha\nbeta", .expected = .{ .row = 1 } },
+        .{ .text = "alpha\nbeta\n", .expected = .{ .row = 1 } },
+    };
+    for (cases) |case| {
+        var buffer = try Buffer.init(std.testing.allocator);
+        defer buffer.deinit();
+        _ = try buffer.insertText(.{}, case.text);
+        try std.testing.expectEqualDeep(case.expected, posFileEnd(&buffer));
+    }
+}
+
 /// Byte categories used to identify word-motion boundaries.
 const CharClass = enum {
     /// A literal space or an implicit newline when classified by `classAt`.

@@ -886,12 +886,12 @@ fn gotoKey(self: *Editor, key: vaxis.Key, extend: bool) !void {
 
 /// Move to the beginning of the document, extending the selection when requested.
 fn gotoFileStart(self: *Editor, extend: bool) void {
-    self.moveTo(.{ .row = 0, .col = 0 }, extend);
+    self.moveTo(.{}, extend);
 }
 
 /// Move to the first non-trailing line of the document, extending when requested.
 fn gotoFileEnd(self: *Editor, extend: bool) void {
-    self.moveTo(.{ .row = self.buffer.fileLineCount() - 1, .col = 0 }, extend);
+    self.moveTo(Motions.posFileEnd(&self.buffer), extend);
 }
 
 /// Move to the beginning of the current line, extending when requested.
@@ -944,28 +944,19 @@ test "goto commands move to semantic targets" {
     try std.testing.expectEqual(@as(usize, 4), editor.goal_col);
 }
 
-test "ge handles empty last lines and nonempty last lines" {
-    const cases = [_]struct { text: []const u8, expected: Pos }{
-        .{ .text = "", .expected = .{} },
-        .{ .text = "}\n", .expected = .{} },
-        .{ .text = "}\n\n", .expected = .{ .row = 1 } },
-        .{ .text = "alpha", .expected = .{} },
-        .{ .text = "alpha\nbeta", .expected = .{ .row = 1 } },
-        .{ .text = "alpha\nbeta\n", .expected = .{ .row = 1 } },
-    };
-    for (cases) |case| {
-        var editor = try initTestEditor(case.text);
-        defer editor.deinit();
-        editor.buffer.modified = false;
-        const line_count = editor.buffer.lineCount();
-        try editor.handleKey(.{ .codepoint = 'g' });
-        try editor.handleKey(.{ .codepoint = 'e' });
-        try std.testing.expectEqual(Mode.normal, editor.mode);
-        try std.testing.expectEqualDeep(case.expected, editor.sel.head);
-        try std.testing.expectEqualDeep(case.expected, editor.sel.anchor);
-        try std.testing.expect(!editor.buffer.modified);
-        try std.testing.expectEqual(line_count, editor.buffer.lineCount());
-    }
+test "ge keybinding moves to file end" {
+    var editor = try initTestEditor("alpha\nbeta");
+    defer editor.deinit();
+    editor.buffer.modified = false;
+
+    try editor.handleKey(.{ .codepoint = 'g' });
+    try editor.handleKey(.{ .codepoint = 'e' });
+
+    const expected: Pos = .{ .row = 1 };
+    try std.testing.expectEqual(Mode.normal, editor.mode);
+    try std.testing.expectEqualDeep(expected, editor.sel.head);
+    try std.testing.expectEqualDeep(expected, editor.sel.anchor);
+    try std.testing.expect(!editor.buffer.modified);
 }
 
 // ---------------------------------------------------------------------------
