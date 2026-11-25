@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 24 November 2026
+## Implementation progress — 25 November 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 24 November 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 25 November 2026.
 
 Implemented:
 
@@ -60,7 +60,13 @@ These use Buffer/Selection directly, require non-null results during expected tr
 
 Return contracts remain intentionally different: word traversals return ?Selection because they may produce no result; line-selection calculators always return Selection (possibly unchanged). Do not replace null with the original selection during this extraction: editor wrappers only update goal_col when a result exists. A successful identical selection must not be conflated with no traversal.
 
-24 November checkpoint: source review confirms the direct e/E and b/B traversal tests are already in `Motions.zig`; the older handover task proposing the b/B migration was stale. No source code changed in this checkpoint. Next candidate: move `repeated w does not select the previous trailing space` into a direct `Motions.selWordForward` test, retaining `repeated w in select mode selects multiple words` and representative uppercase keybinding tests in Editor. Module reduction remains the priority; do not resume history unless the user asks.
+Additional focused test migrations on 25 November:
+
+- `repeated w does not select the previous trailing space` is now the direct `selWordForward short words include trailing whitespace` test in Motions. Select-mode `w/W` and uppercase binding tests remain in Editor.
+- `right motion reaches trailing empty line and stops at EOF` is now the direct `posRight reaches trailing empty line and stops at EOF` test in Motions.
+- `e selects successive word ends` was split: `selWordEnd short words select successive word ends` owns the direct traversal sequence in Motions, while `wordEndOnce updates goal column` remains in Editor for the `goal_col` wrapper policy.
+
+`zig build test` passes after these migrations. Next: inspect the remaining Editor tests before choosing another extraction; the obvious pure Motion tests have now moved. Module reduction remains the priority; do not resume history unless the user asks.
 
 Remaining: focused test/module separation; History stack ownership and recording/replay; command dispatch/configurable bindings; transaction/revision-based dirty tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
@@ -244,4 +250,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 24 November 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 25 November 2026. This does not mean the remaining acceptance criteria are complete.

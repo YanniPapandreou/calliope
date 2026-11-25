@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 24 November 2026.
+Updated: 25 November 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 24 November 2026. This was a documentation-only checkpoint after source review; no source changed. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
+- Latest `zig build test`: passed on 25 November 2026 after the focused Motion-test migrations below. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -158,11 +158,17 @@ Backward tests explicitly assert non-null at each expected step and null after r
 
 The user asked about standardizing sel* return types. Keep the intentional distinction for now: word functions return ?Selection (null means no traversal result), line calculators return Selection (unchanged can be a valid outcome). Null preserves selection AND goal_col in editor wrappers; returning the original selection and assigning its head column could change goal_col. Do not infer traversal success by comparing selections. A shared richer result was discussed but not adopted.
 
-## 24 November checkpoint and immediate next task
+## Completed on 25 November: final obvious pure Motion-test migrations
 
-Source review confirmed that the direct e/E and b/B traversal tests are already in `Motions.zig`; the previous immediate task proposing the b/B migration was stale. `zig build test` passed with Zig 0.16.0. No source changed during this checkpoint.
+- `repeated w does not select the previous trailing space` moved to Motions as `selWordForward short words include trailing whitespace`. It directly invokes `selWordForward` with short-word behavior, asserts a result at every step, and compares copied Buffer text. Select-mode `w/W` and representative uppercase binding tests remain in Editor.
+- `right motion reaches trailing empty line and stops at EOF` moved to Motions as `posRight reaches trailing empty line and stops at EOF`. It directly tests `posRight` for `"}"`, `"}\n"`, and the empty buffer, carrying each returned position into the next step and confirming repeated movement stops at EOF.
+- `e selects successive word ends` was split. Its direct sequence is now `selWordEnd short words select successive word ends` in Motions. Editor retains `wordEndOnce updates goal column`, which starts with a deliberately different goal and confirms the wrapper changes it to the calculated head column.
 
-Next candidate: move `repeated w does not select the previous trailing space` into a direct `Motions.selWordForward` test. Preserve its input and expected sequence, but assert non-null selections and copied selected text directly from Buffer. Keep `repeated w in select mode selects multiple words`, its W counterpart, and representative uppercase binding tests in Editor as integration coverage. Briefly propose this one migration and let the user write it unless asked to implement.
+`zig build test` passed with Zig 0.16.0 after these migrations.
+
+## Immediate next task
+
+Inspect the remaining `Editor.zig` tests before proposing another extraction. The obvious pure Motion tests are now in Motions; retain integration tests that exercise mode, counts, status, key dispatch, selection policy, or `goal_col`. Do not resume history work.
 
 History work remains paused. When explicitly resumed, next ownership step is History.zig undo/redo ArrayList(Transaction), clear/deinit and reuse/leak tests, separate from live recording/replay. Transaction.deinit may need pub visibility for that future use. No history methods have been integrated into applyEdit.
 
@@ -190,4 +196,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Current priority is module/test separation; history remains explicitly paused. Latest suite passed on 24 November 2026 during a documentation-only checkpoint. Direct e/E and b/B traversal migrations are complete. Next candidate: migrate `repeated w does not select the previous trailing space` to Motions, retaining select-mode and representative binding coverage in Editor. Inspect the current checkout before giving one brief task. This documentation update changes no source and does not commit or push anything.
+Current priority is module/test separation; history remains explicitly paused. Latest suite passed on 25 November 2026 after migrating the remaining obvious pure Motion tests. Inspect the remaining Editor tests before proposing one brief extraction; retain integration coverage for mode, counts, status, key dispatch, selection policy, and `goal_col`. This documentation update changes no source and does not commit or push anything.
