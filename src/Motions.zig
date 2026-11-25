@@ -46,6 +46,27 @@ pub fn posRight(buffer: *const Buffer, pos: Pos, count: usize) Pos {
     return new_pos;
 }
 
+test "posRight reaches trailing empty line and stops at EOF" {
+    for ([_][]const u8{ "}", "}\n", "" }) |text| {
+        var buf = try Buffer.init(std.testing.allocator);
+        defer buf.deinit();
+        const end = try buf.insertText(.{}, text);
+        var pos: Pos = .{};
+        if (text.len > 0) {
+            pos = posRight(&buf, pos, 1);
+            try std.testing.expectEqualDeep(Pos{ .col = 1 }, pos);
+            if (std.mem.endsWith(u8, text, "\n")) {
+                pos = posRight(&buf, pos, 1);
+                try std.testing.expectEqualDeep(Pos{ .row = 1 }, pos);
+            }
+        }
+        for (0..3) |_| {
+            pos = posRight(&buf, pos, 1);
+            try std.testing.expectEqualDeep(end, pos);
+        }
+    }
+}
+
 /// Calculate a vertical target by adding delta rows and clamping to existing rows.
 /// The returned column is the requested goal_col, which may exceed the target
 /// line length; the caller must clamp it before use as a valid buffer position.
@@ -266,6 +287,27 @@ test "selWordEnd long words preserve punctuation and newline boundaries" {
     const expected = [_][]const u8{ "pub", " const", " Mode", " =", " enum", " {", "    normal,", "    insert,", "    select,", "    goto,", " //", " minor" };
     for (expected) |word| {
         const next = selWordEnd(&buf, current, false, .long);
+        try std.testing.expect(next != null);
+        current = next.?;
+        const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);
+        defer std.testing.allocator.free(result_text);
+        try std.testing.expectEqualStrings(word, result_text);
+    }
+}
+
+test "selWordEnd short words select successive word ends" {
+    var buf = try Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    _ = try buf.insertText(.{}, "pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
+    var current: Selection = .{};
+    const expected = [_][]const u8{
+        "pub",        " const", " Mode",      " =",     " enum",      " {",
+        "    normal", ",",      "    insert", ",",      "    select", ",",
+        "    goto",   ",",      " //",        " minor", " mode",
+    };
+    for (expected) |word| {
+        const next = selWordEnd(&buf, current, false, .short);
         try std.testing.expect(next != null);
         current = next.?;
         const result_text = try buf.copyRange(current.min(), current.max(), std.testing.allocator);

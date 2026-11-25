@@ -1287,28 +1287,6 @@ test "motions dismiss status while ignored startup keys preserve it" {
     }
 }
 
-test "right motion reaches trailing empty line and stops at EOF" {
-    for ([_][]const u8{ "}", "}\n", "" }) |text| {
-        var editor: Editor = .{
-            .alloc = std.testing.allocator,
-            .io = undefined,
-            .buffer = try .init(std.testing.allocator),
-        };
-        defer editor.deinit();
-        const end = try editor.buffer.insertText(.{}, text);
-        if (text.len > 0) {
-            try editor.handleKey(.{ .codepoint = 'l' });
-            try std.testing.expectEqualDeep(Pos{ .col = 1 }, editor.sel.head);
-            if (std.mem.endsWith(u8, text, "\n")) {
-                try editor.handleKey(.{ .codepoint = 'l' });
-                try std.testing.expectEqualDeep(Pos{ .row = 1 }, editor.sel.head);
-            }
-        }
-        for (0..3) |_| try editor.handleKey(.{ .codepoint = 'l' });
-        try std.testing.expectEqualDeep(end, editor.sel.head);
-    }
-}
-
 /// Move by a signed row offset while retaining the desired column.
 fn moveVertical(self: *Editor, delta: isize, extend: bool) void {
     const goal = self.goal_col;
@@ -1402,20 +1380,16 @@ fn wordEnd(self: *Editor, extend: bool, count: usize, kind: Motions.WordKind) vo
     for (0..count) |_| self.wordEndOnce(extend, kind);
 }
 
-test "e selects successive word ends" {
-    var editor = try initTestEditor("pub const Mode = enum {\n    normal,\n    insert,\n    select,\n    goto, // minor mode ");
+test "wordEndOnce updates goal column" {
+    var editor = try initTestEditor("pub const");
     defer editor.deinit();
+    // Deliberately set goal col to a different value
+    editor.goal_col = 99;
 
-    const expected = [_][]const u8{
-        "pub",        " const", " Mode",      " =",     " enum",      " {",
-        "    normal", ",",      "    insert", ",",      "    select", ",",
-        "    goto",   ",",      " //",        " minor", " mode",
-    };
-    for (expected) |word| {
-        try editor.handleKey(.{ .codepoint = 'e' });
-        try expectSelectedText(&editor, word);
-        try std.testing.expectEqual(editor.sel.head.col, editor.goal_col);
-    }
+    editor.wordEndOnce(false, .short);
+    try expectSelectedText(&editor, "pub");
+    try std.testing.expectEqual(2, editor.sel.head.col);
+    try std.testing.expectEqual(2, editor.goal_col);
 }
 
 test "repeated e in select mode selects multiple words" {
