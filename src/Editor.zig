@@ -1034,6 +1034,19 @@ fn saveCommand(self: *Editor, maybe_path: ?[]const u8) !bool {
     return true;
 }
 
+test ":wq without a filename does not quit" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    try editor.cmd.appendSlice(std.testing.allocator, "wq");
+    try editor.runCommand(false);
+    try std.testing.expectEqualStrings("no file name (use :w <path>)", editor.status.items);
+    try std.testing.expect(!editor.should_quit);
+}
+
 /// Enter normal mode and collapse the selection to its head.
 fn enterNormal(self: *Editor) void {
     self.mode = .normal;
