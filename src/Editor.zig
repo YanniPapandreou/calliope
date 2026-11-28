@@ -1060,6 +1060,16 @@ test ":w! reports an unknown command" {
     try std.testing.expect(!editor.should_quit);
 }
 
+test ":2 moves to the second line" {
+    var editor = try initTestEditor("line one\nline two\nline three");
+    defer editor.deinit();
+    try std.testing.expectEqualDeep(@as(Selection, .{}), editor.sel);
+    try editor.cmd.appendSlice(std.testing.allocator, "2");
+    try editor.runCommand(false);
+    const expected_sel: Selection = .{ .anchor = .{ .row = 1 }, .head = .{ .row = 1 } };
+    try std.testing.expectEqualDeep(expected_sel, editor.sel);
+}
+
 /// Enter normal mode and collapse the selection to its head.
 fn enterNormal(self: *Editor) void {
     self.mode = .normal;
