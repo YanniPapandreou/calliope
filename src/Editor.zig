@@ -30,6 +30,7 @@ const Editor = @This();
 
 test {
     _ = @import("Transaction.zig");
+    _ = @import("History.zig");
     _ = Buffer;
 }
 

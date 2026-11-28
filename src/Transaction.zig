@@ -27,7 +27,7 @@ after: EditorSnapshot,
 
 /// Release every record, then the outer list, using their allocating allocator.
 /// Snapshots own no memory. Call exactly once; the transaction is invalid afterward.
-fn deinit(self: *Transaction, alloc: std.mem.Allocator) void {
+pub fn deinit(self: *Transaction, alloc: std.mem.Allocator) void {
     for (self.edit_records.items) |*record| record.deinit(alloc);
     self.edit_records.deinit(alloc);
     self.* = undefined;
