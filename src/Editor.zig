@@ -1047,6 +1047,19 @@ test ":wq without a filename does not quit" {
     try std.testing.expect(!editor.should_quit);
 }
 
+test ":w! reports an unknown command" {
+    var editor: Editor = .{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .buffer = try .init(std.testing.allocator),
+    };
+    defer editor.deinit();
+    try editor.cmd.appendSlice(std.testing.allocator, "w!");
+    try editor.runCommand(false);
+    try std.testing.expectEqualStrings("unknown command: w!", editor.status.items);
+    try std.testing.expect(!editor.should_quit);
+}
+
 /// Enter normal mode and collapse the selection to its head.
 fn enterNormal(self: *Editor) void {
     self.mode = .normal;
