@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 25 November 2026.
+Updated: 29 November 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 25 November 2026 after the focused Motion-test migrations below. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
+- Latest `zig build test`: passed on 29 November 2026 after History ownership and first live insertion-recording coverage. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -111,9 +111,9 @@ Assistant added, at explicit request, `loadFile preserves text path and dirty st
 - EditorSnapshot is data only. Editor.captureSnapshot/restoreSnapshot handle editor fields. Snapshot test stays in Editor.
 - Transaction owns ordered ArrayList(EditRecord), before/after snapshots and nested deinit. Test moved to Transaction.zig, uses Buffer and explicit snapshots, reserves capacity before record transfers and checks two sequential records. Imported in Editor's test block so its tests are included. No recording/replay/history stacks exist yet.
 
-## Current focus: reduce large modules; history explicitly paused
+## Current focus: incremental history recording
 
-The user explicitly paused history to work on module separation. Do not automatically resume the earlier History-container task. They prefer short specific next tasks, exact test names when migrating tests, and extra hints only when asked. They sometimes explicitly ask the assistant to move tests or add documentation; those requests authorize those edits, not unrelated source changes.
+The user resumed history work after the focused module/test extractions. Continue in small verified steps: one mutation family at a time, preserving command-specific selection/mode policy and failure atomicity. They prefer short specific next tasks, exact test names when migrating tests, and extra hints only when asked. They sometimes explicitly ask the assistant to move tests or add documentation; those requests authorize those edits, not unrelated source changes.
 
 Current module layout:
 
@@ -128,6 +128,7 @@ Current module layout:
 - AutoPair.zig: pair table and read-only autoPairClosing/backspaceEnd taking explicit Buffer/positions. Inclusive backspace endpoint contract retained. Editor performs atomic edits and state updates. Module/helper docs added; build/test passed.
 - Motions.zig: horizontal helpers; posVertical row clamping (column intentionally unclamped, caller moveTo handles it); word classification and selWordForward/selWordEnd/selWordBackward; firstNonBlank; selLineOnce; selExtendToLineBounds; selShrinkToLineBounds. These read Buffer and return positions/selections. Editor wrappers clear status, apply results, preserve/update goal as before, and repeat counts. All three word families extracted; no known incomplete references remain.
 - CommandParser.zig: pure, allocation-free parsing of command-line bytes into a typed `Command` union. Write and write-quit variants borrow an optional path slice from their input, so execution must remain synchronous. It recognizes `q`, `q!`, `w`, `wq`, and numeric line targets. Unsupported forms, including `w!` and commands with arguments other than `w`/`wq`, intentionally parse as unknown for now.
+- History.zig: owns ordered undo/redo `ArrayList(Transaction)` stacks. `clear` retains outer capacity while freeing transactions; `deinit` releases everything. `prepareCommit` reserves one undo slot before mutation without changing history; `commitPrepared` performs the infallible redo-clear/undo-append ownership transfer. `commit` is the fallible convenience wrapper. Tests cover cleanup, reuse, successful branching, OOM preservation, and the no-allocation prepared-commit path.
 
 Line-selection extraction preserves original behavior: selLineOnce returns forward selection; extend/shrink preserve direction. Extend/shrink Editor wrappers do not change goal_col. Shrink uses original boundary logic, including collapsed column-zero outcome for two partial lines; this was an extraction, not a redesign. Existing unsigned `hi.row - 1 >= 0` guard remains as original code; broader arithmetic cleanup was not part of migration.
 
@@ -171,11 +172,19 @@ The user asked about standardizing sel* return types. Keep the intentional disti
 
 `Editor.runCommand` now switches over `CommandParser.parse(self.cmd.items)` instead of tokenizing and comparing command strings itself. `saveCommand` centralizes optional path setup, saving, and success status. It returns false after a missing-filename status, so `wq` sets `should_quit` only after a successful save. Direct `CommandParser` tests cover supported command forms, optional paths, numeric targets, and unknown `w!`; `zig build test` passes after integration.
 
+## Completed on 29 November: History ownership and first live recording
+
+- `Transaction.deinit` is public so History can own and release transactions.
+- Editor now owns a default-empty History and releases it during `Editor.deinit`.
+- `History.prepareCommit` separates fallible undo-capacity reservation from `commitPrepared`, which performs no allocations. This lets callers reserve all required storage before changing document text, then clear redo and transfer transaction ownership after successful command policy.
+- Non-empty `insertBytes` now records one transaction. It captures `before`, reserves History and record capacity, owns exact removed/inserted bytes in an EditRecord before mutation, applies the edit, performs the pre-existing selection/goal policy, captures `after`, and commits prepared History. Empty insertions remain no-ops and do not record history.
+- Direct insertion tests now cover transaction metadata/snapshots, no-op history, and every tested allocation-failure offset. On failure, text, editor state, dirty state, and both history stacks remain unchanged. History tests cover nested cleanup, clear/reuse, branching commit, OOM during reservation, and allocation-free prepared commit.
+
+There is no undo/redo replay yet. `applyEdit` remains a text replacement boundary; only `insertBytes` currently performs live recording.
+
 ## Immediate next task
 
-Add one direct Editor test for `wq` without a filename. Populate `editor.cmd` with `wq`, call `runCommand(false)`, and assert the missing-filename status plus `should_quit == false`. This protects the new `saveCommand` boolean contract. Do not resume history work.
-
-History work remains paused. When explicitly resumed, next ownership step is History.zig undo/redo ArrayList(Transaction), clear/deinit and reuse/leak tests, separate from live recording/replay. Transaction.deinit may need pub visibility for that future use. No history methods have been integrated into applyEdit.
+Migrate the auto-pair branch of `insertTypedText` to one recorded transaction. Unpaired input must continue delegating to already-recorded `insertBytes`. The pair path should reserve before mutation, record the complete two-byte pair as one EditRecord, capture the existing cursor-between-pair after snapshot, and commit without allocating. Add `insertTypedText records an auto-pair as one undo transaction`. Do not implement undo/redo replay yet.
 
 ## Performance decision
 
@@ -186,8 +195,8 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 ## Remaining roadmap and cautions
 
 - All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
-- Buffer loading and startup Editor.open staging, EditResult mapping and history record/snapshot/transaction ownership are complete. Current priority is module/test separation; history is paused. Command dispatch/configurable bindings remain incomplete.
-- applyEdit returns metadata with mapPos; live recording/undo/redo/revisions remain absent. EditRecord preparation is not connected to it.
+- Buffer loading and startup Editor.open staging, EditResult mapping and history record/snapshot/transaction ownership are complete. Current priority is incremental history recording. Command dispatch/configurable bindings remain incomplete.
+- applyEdit returns metadata with mapPos. History owns transactions and `insertBytes` records them, but most mutation families, undo/redo replay, and revision tracking remain absent.
 - Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
 - Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
 - Borrowed input slices must not be used after replacement frees original storage.
@@ -201,4 +210,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Current priority is module/test separation; history remains explicitly paused. Latest suite passed on 25 November 2026 after migrating the remaining obvious pure Motion tests. Inspect the remaining Editor tests before proposing one brief extraction; retain integration coverage for mode, counts, status, key dispatch, selection policy, and `goal_col`. This documentation update changes no source and does not commit or push anything.
+Current priority is incremental history recording. Latest suite passed on 29 November 2026 after History ownership and `insertBytes` recording work. Next: migrate the auto-pair branch of `insertTypedText` as one complete-pair transaction, retaining the current cursor-between-pair policy. Do not begin replay yet. This documentation update changes no source and does not commit or push anything.

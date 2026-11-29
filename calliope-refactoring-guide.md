@@ -6,9 +6,9 @@ Preserve today's editing behavior while making changes independent of physical k
 
 Original design based on inspection of the default branch on 12 October 2026: [Editor.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Editor.zig) (blob `13be181cad9504404f8f41aee81aa310fbd39947`), [Buffer.zig](https://github.com/YanniPapandreou/calliope/blob/main/src/Buffer.zig) (blob `cabc1279fc0e4fbd10615b301711056d80db5349`), and [build.zig](https://github.com/YanniPapandreou/calliope/blob/main/build.zig). Implementation is now underway; the progress section below describes the local state. Architectural snippets remain illustrative unless explicitly identified as implemented.
 
-## Implementation progress — 25 November 2026
+## Implementation progress — 29 November 2026
 
-See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 25 November 2026.
+See [the iterative handover](calliope-refactoring-handover.md) for working preferences and the next task. `zig build test` passes on the current local source with Zig 0.16.0, checked on 29 November 2026.
 
 Implemented:
 
@@ -18,7 +18,7 @@ Implemented:
 - Same-row replacements without newlines stage one new `Line`, then swap it into the existing row. A deferred cleanup frees staged storage on failure or the old line on success. Other replacements copy prefix/suffix, build a temporary buffer, then swap only `lines`. All fallible work precedes publication. Borrowed replacement bytes are consumed before original storage is freed.
 - Replacement tests cover insertion, deletion, replacement, newline joining, multiline replacement, whole-document deletion, path preservation, and aliased input. Failure-offset loops check text and clean-state preservation at every allocation failure for representative single-line and multiline replacements; these are not exhaustive coverage of every operation or resize/remap failure.
 - `Editor.applyEdit` returns `!EditResult` containing start, old_end, inserted_end and a pure mapPos method, and delegates to buffer.replaceRange. It does not yet record history or capture removed bytes during live editing. It leaves selection, mode, and `goal_col` unchanged.
-- `insertBytes` now uses `applyEdit(start, start, text)`, retaining existing anchor remapping and head/goal updates. Direct tests cover reversed selections, multiline insertion, and editor-state preservation on the first allocation failure. Existing integration tests remain.
+- `insertBytes` now uses `applyEdit(start, start, text)`, retaining existing anchor remapping and head/goal updates. It is the first live history-recording path: non-empty insertion prepares all History/Transaction/EditRecord allocations before mutation, records one exact insertion edit, captures before/after snapshots around the command policy, then commits without allocating. Empty insertion preserves its existing no-op selection/goal behavior and creates no history entry. Direct tests cover reversed selections, multiline insertion, transaction metadata, empty no-op history, and allocation-failure preservation through every tested allocation offset. Existing integration tests remain.
 
 - `insertTypedText` now inserts auto-pairs atomically. It inspects original neighbors, handles unpaired text through `insertBytes`, and constructs a stack `[2]u8` for a pair (the resolver only pairs single-byte input). One `applyEdit(start, start, &to_insert)` inserts both bytes. The original anchor is remapped through the full insertion; head is placed after the opener; originally collapsed selections remain collapsed between the pair. Selection and goal updates happen only after success.
 - Direct pairing tests cover reversed-selection anchor/head/goal/mode/dirty behavior and an allocation-failure loop verifying the original text and complete editor state remain unchanged for the tested pairing case. Existing pair, quote, neighbor-policy, and integration tests pass.
@@ -39,11 +39,11 @@ Implemented:
 - Loading edge tests now cover a missing file in an isolated temporary directory preserving old state, and reloading via `buf.path.?` after modifying the buffer. Both pass.
 - `Editor.open` now stages a temporary Buffer and status list. Existing-file and FileNotFound branches prepare their messages before shared whole-buffer/status swaps; failure cleans temporary state and leaves the editor unchanged. Startup-context failure-offset regression tests cover both branches. They use exactly three bytes of original status capacity and disable allocator resizing so status growth cannot evade allocation-failure injection. Broader opening into a nonempty editor is not specified/tested.
 - `EditResult.zig` now owns edit metadata and position mapping, composing deletion then insertion. Positions inside removed text and exactly at insertion start follow the inserted bytes. Boundary/multiline/no-op/EOF tests and an applyEdit integration test pass. Typing, pairing, backspace and select-mode paste use mapPos while keeping command-specific cursor policy.
-- History building blocks exist but are not connected to live editing: `EditRecord.zig` owns removed/inserted copies with failure-safe preparation and cleanup; inserted_end is a placeholder until finalized after successful editing. `EditorSnapshot.zig` holds selection/goal/mode values; capture/restore methods remain in Editor. `Transaction.zig` owns ordered records and before/after snapshots. Ownership, allocation-failure, and cleanup tests pass. No History container, recording, undo/redo, or revision tracking yet.
+- History foundations now include `History.zig`, which owns undo/redo transaction stacks. `clear`/`deinit` release nested transaction ownership; `prepareCommit` reserves an undo slot before document mutation; `commitPrepared` is allocation-free, clears redo, and transfers the completed transaction; `commit` remains the fallible convenience wrapper. Ownership, reuse, commit, no-allocation-after-preparation, and allocation-failure tests pass. Editor owns History and `insertBytes` is currently the only live recording path. There is still no undo/redo replay or revision tracking.
 
-### Current focus: module separation (history paused at user request)
+### Current focus: incremental history recording
 
-Extracted modules: Pos, Mode, Selection, EditResult, EditRecord, EditorSnapshot, Transaction, EditorView, AutoPair, Motions, and CommandParser. No editor_types wrapper remains. Mode is a named enum exported from Mode.zig; the others use file-as-struct/module patterns as appropriate. Selection may depend on Buffer, while Buffer depends only on Pos, avoiding the earlier shared-types cycle.
+Extracted modules: Pos, Mode, Selection, EditResult, EditRecord, EditorSnapshot, Transaction, History, EditorView, AutoPair, Motions, and CommandParser. No editor_types wrapper remains. Mode is a named enum exported from Mode.zig; the others use file-as-struct/module patterns as appropriate. Selection may depend on Buffer, while Buffer depends only on Pos, avoiding the earlier shared-types cycle.
 
 EditorView contains rendering and scrolling helpers with a small Editor.draw wrapper. It imports Editor and updates scroll offsets; draw-only helpers accept a const editor. AutoPair contains read-only insertion/backspace pair rules taking Buffer and explicit positions. Motions contains horizontal/vertical calculations, word classification and w/W/e/E/b/B selection calculations, firstNonBlank, whole-line selection, extending and shrinking to line bounds. Editor retains command/count wrappers, status changes, applying results, and goal/mode policy. posVertical clamps rows only; Editor.moveTo clamps its returned column while preserving the original goal.
 
@@ -70,7 +70,9 @@ Additional focused test migrations on 25 November:
 
 Command parsing is now separated into `CommandParser.zig`. Its typed `Command` union represents `q`, `q!`, `w`/`wq` with an optional borrowed path, numeric line targets, and unknown input. `runCommand` parses `self.cmd.items` once and switches over that result. Unsupported forms such as `w!`, and commands with arguments other than `w`/`wq`, intentionally parse as unknown for now. `saveCommand` centralizes the shared path/save/status flow and returns whether saving occurred, so `wq` does not quit after a missing-filename status. Direct parser tests cover supported forms, a numeric target, and `w!`; no dedicated command-execution regression tests have been added yet.
 
-Remaining: focused test/module separation; History stack ownership and recording/replay; command dispatch/configurable bindings; transaction/revision-based dirty tracking; broader failure tests. The audit establishes routing, not universal command error safety.
+Next: migrate the auto-pair branch of `insertTypedText` to one history transaction and one complete-pair record. Unpaired text already delegates to recorded `insertBytes`. Add `insertTypedText records an auto-pair as one undo transaction`, including the cursor-between-pair after snapshot. Do not implement undo/redo replay yet.
+
+Remaining: recording the other mutation families; undo/redo replay; command dispatch/configurable bindings; transaction/revision-based dirty tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
 Current foundations:
 
@@ -78,7 +80,7 @@ Current foundations:
 - `Pos` uses rows and **byte** columns. Newlines are implicit between stored lines; the last line-end is EOF, not a newline.
 - `insertText` returns the position after insertion and remains a storage/test helper. `copyRange` takes inclusive endpoints; legacy `deleteRange` was removed.
 - `posAfterInsertion` and `posAfterDeletion` already remap positions. Editing is spread across typing, backspace, paste, replacement, and line opening.
-- There is no undo history yet. The unused direct-byte `replaceText` method has been removed.
+- History ownership and first insertion recording exist, but there is no undo/redo replay yet. The unused direct-byte `replaceText` method has been removed.
 
 ## Architecture and responsibilities
 
@@ -252,4 +254,4 @@ Reserve history capacity and capture exact old bytes **before** mutation. Publis
 - Failed edits/transactions preserve text, editor state, history, and dirty state; no-op edits create no history. Replacement correctly marks the document dirty.
 - Undo/redo round-trip each mutation family and grouped commands; branching clears redo, replay records nothing, and saved-revision dirty tracking works.
 - Commands work directly and through both default and alternate bindings; representative keypress workflows remain covered.
-- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 25 November 2026. This does not mean the remaining acceptance criteria are complete.
+- Run the repository's `zig build test` with its supported Zig toolchain after each migration stage. Latest local check: passed with Zig 0.16.0 on 29 November 2026. This does not mean the remaining acceptance criteria are complete.
