@@ -24,15 +24,12 @@ const EditorView = @import("EditorView.zig");
 const AutoPair = @import("AutoPair.zig");
 const Motions = @import("Motions.zig");
 const CommandParser = @import("CommandParser.zig");
+const EditRecord = @import("EditRecord.zig");
+const Transaction = @import("Transaction.zig");
+const History = @import("History.zig");
 
 /// The editor state and operations defined by this module.
 const Editor = @This();
-
-test {
-    _ = @import("Transaction.zig");
-    _ = @import("History.zig");
-    _ = Buffer;
-}
 
 // ---------------------------------------------------------------------------
 // Editor state
@@ -64,6 +61,8 @@ cmd: std.ArrayList(u8) = .empty,
 register: std.ArrayList(u8) = .empty,
 /// Pending decimal count digits for normal- and select-mode actions.
 count: std.ArrayList(u8) = .empty,
+/// Owns undo and redo transactions; recording and replay are not wired yet.
+history: History = .{},
 
 // ---------------------------------------------------------------------------
 // Lifecycle and file access
@@ -85,6 +84,7 @@ pub fn deinit(self: *Editor) void {
     self.cmd.deinit(self.alloc);
     self.register.deinit(self.alloc);
     self.count.deinit(self.alloc);
+    self.history.deinit(self.alloc);
     self.* = undefined;
 }
 
@@ -1710,43 +1710,142 @@ test "applyEdit can replace text but leaves editor selection, mode and goal_col 
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
+
+    if (text.len == 0) {
+        const edit_result = try self.applyEdit(start, start, text);
+        const end = edit_result.inserted_end;
+        self.sel.anchor = edit_result.mapPos(self.sel.anchor);
+        self.sel.head = end;
+        self.goal_col = end.col;
+        return;
+    }
+
+    // Put the new transaction/recording path here for non-empty text.
+    const before = self.captureSnapshot();
+
+    try self.history.prepareCommit(self.alloc);
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        start,
+        start,
+        text,
+    );
+    errdefer record.deinit(self.alloc);
+
     const edit_result = try self.applyEdit(start, start, text);
     const end = edit_result.inserted_end;
+
     self.sel.anchor = edit_result.mapPos(self.sel.anchor);
     self.sel.head = end;
     self.goal_col = end.col;
+
+    record.inserted_end = end;
+    transaction.edit_records.appendAssumeCapacity(record);
+
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "insertBytes records an undo transaction" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.insertBytes("!");
+
+    try std.testing.expectEqualStrings("!hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(Selection{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } }, editor.sel);
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{}, record.start);
+    try std.testing.expectEqualDeep(Pos{}, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, record.inserted_end);
+    try std.testing.expectEqualStrings("", record.removed);
+    try std.testing.expectEqualStrings("!", record.inserted);
+}
+
+test "insertBytes does not record an empty insertion" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.insertBytes("");
+
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqualDeep(before.sel, editor.sel);
+    try std.testing.expectEqual(before.goal_col, editor.goal_col);
+    try std.testing.expectEqual(before.mode, editor.mode);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
 }
 
 test "insertBytes preserves editor state when editing fails" {
-    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var editor: Editor = .{
-        .alloc = failing_alloc_state.allocator(),
-        .io = undefined,
-        .buffer = try .init(failing_alloc_state.allocator()),
-    };
-    defer editor.deinit();
-    _ = try editor.buffer.insertText(.{}, "hello");
     const mode: Mode = .insert;
     const sel: Selection = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
     const goal_col: usize = 1;
-    editor.mode = mode;
-    editor.sel = sel;
-    editor.goal_col = goal_col;
-    editor.buffer.modified = false;
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "hello");
+        editor.mode = mode;
+        editor.sel = sel;
+        editor.goal_col = goal_col;
+        editor.buffer.modified = false;
 
-    failing_alloc_state.fail_index = failing_alloc_state.alloc_index;
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
 
-    try std.testing.expectError(
-        error.OutOfMemory,
-        editor.insertBytes("XY"),
-    );
-
-    try std.testing.expectEqual(1, editor.buffer.lineCount());
-    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
-    try std.testing.expectEqualDeep(sel, editor.sel);
-    try std.testing.expectEqual(mode, editor.mode);
-    try std.testing.expectEqual(goal_col, editor.goal_col);
-    try std.testing.expect(!editor.buffer.modified);
+        if (editor.insertBytes("XY")) |_| {
+            try std.testing.expectEqualStrings("hXYello", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(Selection{ .anchor = .{ .col = 5 }, .head = .{ .col = 3 } }, editor.sel);
+            try std.testing.expectEqual(mode, editor.mode);
+            try std.testing.expectEqual(@as(usize, 3), editor.goal_col);
+            try std.testing.expect(editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(1, editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(sel, editor.sel);
+            try std.testing.expectEqual(mode, editor.mode);
+            try std.testing.expectEqual(goal_col, editor.goal_col);
+            try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+        }
+    }
 }
 
 test "insertBytes preserves a reversed selection when typing before it" {

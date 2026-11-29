@@ -92,6 +92,25 @@ test "History.clear releases transactions and leaves stacks reusable" {
     try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
 }
 
+/// Reserve one unused undo-stack slot before a transaction-producing mutation.
+///
+/// This changes capacity only: it does not take ownership, clear redo history, or
+/// otherwise change stack contents. On error, the caller still owns its future
+/// transaction and both stacks remain unchanged.
+pub fn prepareCommit(self: *History, alloc: std.mem.Allocator) !void {
+    try self.undo_stack.ensureUnusedCapacity(alloc, 1);
+}
+
+/// Commit a transaction after prepareCommit has reserved its undo-stack slot.
+///
+/// This is infallible and performs no allocations. It discards redo history, then
+/// takes ownership of transaction by appending it as the newest undo step. The
+/// caller must not deinitialize or otherwise use transaction afterward.
+pub fn commitPrepared(self: *History, alloc: std.mem.Allocator, transaction: Transaction) void {
+    clearStack(&self.redo_stack, alloc);
+    self.undo_stack.appendAssumeCapacity(transaction);
+}
+
 /// Add a completed transaction as the newest undo step and discard redo history.
 ///
 /// On success, History takes ownership of transaction and the caller must not
@@ -99,9 +118,28 @@ test "History.clear releases transactions and leaves stacks reusable" {
 /// the caller retains ownership. Capacity is reserved before redo is discarded so
 /// allocation failure cannot lose redo history.
 pub fn commit(self: *History, alloc: std.mem.Allocator, transaction: Transaction) !void {
-    try self.undo_stack.ensureUnusedCapacity(alloc, 1);
-    clearStack(&self.redo_stack, alloc);
-    self.undo_stack.appendAssumeCapacity(transaction);
+    try self.prepareCommit(alloc);
+    self.commitPrepared(alloc, transaction);
+}
+
+test "History.commitPrepared clears redo without allocating" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.redo_stack.ensureTotalCapacity(alloc, 1);
+    history.redo_stack.appendAssumeCapacity(try initTestTransaction(alloc));
+    const transaction = try initTestTransaction(alloc);
+    try history.prepareCommit(alloc);
+
+    const alloc_index = failing_alloc_state.alloc_index;
+    failing_alloc_state.fail_index = alloc_index;
+    history.commitPrepared(alloc, transaction);
+
+    try std.testing.expectEqual(alloc_index, failing_alloc_state.alloc_index);
+    try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), history.redo_stack.items.len);
 }
 
 test "History.commit appends an undo transaction and clears redo" {
