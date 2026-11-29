@@ -1,6 +1,7 @@
 //! History: owned undo and redo transaction stacks for the editor.
-//! This module manages transaction lifetime only; recording and replay remain Editor
-//! policy.
+//! A transaction becomes History-owned only after a successful commit. This module
+//! currently manages lifetime and new-edit branching; recording and replay remain
+//! Editor policy.
 
 // ---------------------------------------------------------------------------
 // Imports and module aliases
@@ -11,21 +12,27 @@ const Transaction = @import("Transaction.zig");
 
 const History = @This();
 
+/// Committed transactions eligible for undo, ordered from oldest to newest.
+/// The newest transaction is at the end of the list.
 undo_stack: std.ArrayList(Transaction) = .empty,
+/// Undone transactions eligible for redo, ordered from oldest to newest.
+/// The newest transaction is at the end of the list.
 redo_stack: std.ArrayList(Transaction) = .empty,
 
+/// Deinitialize every owned transaction while retaining outer-list capacity.
 fn clearStack(stack: *std.ArrayList(Transaction), alloc: std.mem.Allocator) void {
     for (stack.items) |*transaction| transaction.deinit(alloc);
     stack.clearRetainingCapacity();
 }
 
-/// Free every transaction while retaining stack capacity for reuse.
+/// Discard all undo and redo history while retaining stack capacity for reuse.
 pub fn clear(self: *History, alloc: std.mem.Allocator) void {
     clearStack(&self.undo_stack, alloc);
     clearStack(&self.redo_stack, alloc);
 }
 
-/// Free all transactions and both stack allocations.
+/// Discard all transactions and free both outer-list allocations.
+/// The History value is invalid afterward.
 pub fn deinit(self: *History, alloc: std.mem.Allocator) void {
     self.clear(alloc);
     self.undo_stack.deinit(alloc);
@@ -83,4 +90,68 @@ test "History.clear releases transactions and leaves stacks reusable" {
     // Reuse capacity after clear without another outer-list allocation.
     history.undo_stack.appendAssumeCapacity(try initTestTransaction(alloc));
     try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+}
+
+/// Add a completed transaction as the newest undo step and discard redo history.
+///
+/// On success, History takes ownership of transaction and the caller must not
+/// deinitialize or otherwise use that value. On error, neither stack changes and
+/// the caller retains ownership. Capacity is reserved before redo is discarded so
+/// allocation failure cannot lose redo history.
+pub fn commit(self: *History, alloc: std.mem.Allocator, transaction: Transaction) !void {
+    try self.undo_stack.ensureUnusedCapacity(alloc, 1);
+    clearStack(&self.redo_stack, alloc);
+    self.undo_stack.appendAssumeCapacity(transaction);
+}
+
+test "History.commit appends an undo transaction and clears redo" {
+    const alloc = std.testing.allocator;
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.undo_stack.ensureTotalCapacity(alloc, 1);
+    try history.redo_stack.ensureTotalCapacity(alloc, 1);
+    history.undo_stack.appendAssumeCapacity(try initTestTransaction(alloc));
+    history.redo_stack.appendAssumeCapacity(try initTestTransaction(alloc));
+
+    var transaction = try initTestTransaction(alloc);
+    var committed = false;
+    errdefer if (!committed) transaction.deinit(alloc);
+
+    try history.commit(alloc, transaction);
+    committed = true;
+
+    try std.testing.expectEqual(@as(usize, 2), history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), history.redo_stack.items.len);
+}
+
+test "History.commit preserves stacks and caller ownership when reserving undo capacity fails" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    // Give redo something owned, so the test can prove commit did not clear it.
+    try history.redo_stack.ensureTotalCapacity(alloc, 1);
+    history.redo_stack.appendAssumeCapacity(try initTestTransaction(alloc));
+
+    // The candidate remains caller-owned unless commit succeeds.
+    var transaction = try initTestTransaction(alloc);
+    var committed = false;
+    defer if (!committed) transaction.deinit(alloc);
+
+    // Fail commit's very next allocation: undo-stack capacity reservation.
+    failing_alloc_state.fail_index = failing_alloc_state.alloc_index;
+
+    const result = history.commit(alloc, transaction);
+    if (result) |_| {
+        // Avoid double-free if the unexpected success transferred ownership.
+        committed = true;
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
 }
