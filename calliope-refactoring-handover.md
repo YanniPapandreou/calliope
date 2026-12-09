@@ -1,6 +1,6 @@
 # Calliope iterative refactoring handover
 
-Updated: 29 November 2026.
+Updated: 9 December 2026.
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 29 November 2026 after History ownership and first live insertion-recording coverage. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
+- Latest `zig build test`: passed on 9 December 2026 after auto-pair and backspace History recording. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -180,11 +180,17 @@ The user asked about standardizing sel* return types. Keep the intentional disti
 - Non-empty `insertBytes` now records one transaction. It captures `before`, reserves History and record capacity, owns exact removed/inserted bytes in an EditRecord before mutation, applies the edit, performs the pre-existing selection/goal policy, captures `after`, and commits prepared History. Empty insertions remain no-ops and do not record history.
 - Direct insertion tests now cover transaction metadata/snapshots, no-op history, and every tested allocation-failure offset. On failure, text, editor state, dirty state, and both history stacks remain unchanged. History tests cover nested cleanup, clear/reuse, branching commit, OOM during reservation, and allocation-free prepared commit.
 
-There is no undo/redo replay yet. `applyEdit` remains a text replacement boundary; only `insertBytes` currently performs live recording.
+There is no undo/redo replay yet. `applyEdit` remains a text replacement boundary; `insertBytes`, paired `insertTypedText`, and `backspace` currently perform live recording.
+
+## Completed on 9 December: paired insertion and backspace recording
+
+- The auto-pair branch of `insertTypedText` now stages History and one EditRecord before mutation, records the complete two-byte pair, applies the original cursor-between-pair policy, then captures the final snapshot and commits. Unpaired input continues through recorded `insertBytes`.
+- `insertTypedText records an auto-pair as one undo transaction` verifies complete-pair bytes/range and the final collapsed cursor snapshot. The existing allocation-failure loop now checks both History stacks remain empty on failure.
+- `backspace` now stages History and an exact half-open deletion record before editing. The record is transferred to its transaction after the edit, then selection policy runs before the after snapshot/commit. `backspace records a pair deletion undo transaction` checks that `"()"` is one deletion record. Its existing allocation-failure loop now checks empty History on failure.
 
 ## Immediate next task
 
-Migrate the auto-pair branch of `insertTypedText` to one recorded transaction. Unpaired input must continue delegating to already-recorded `insertBytes`. The pair path should reserve before mutation, record the complete two-byte pair as one EditRecord, capture the existing cursor-between-pair after snapshot, and commit without allocating. Add `insertTypedText records an auto-pair as one undo transaction`. Do not implement undo/redo replay yet.
+Migrate `deleteSelection` to one recorded deletion transaction while retaining staged optional-yank/register publication. Record the exact half-open deleted range and empty insertion, capture snapshots around the existing selection-collapse policy, and extend its allocation-failure coverage to preserve empty History. Do not implement undo/redo replay yet.
 
 ## Performance decision
 
@@ -196,7 +202,7 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 
 - All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
 - Buffer loading and startup Editor.open staging, EditResult mapping and history record/snapshot/transaction ownership are complete. Current priority is incremental history recording. Command dispatch/configurable bindings remain incomplete.
-- applyEdit returns metadata with mapPos. History owns transactions and `insertBytes` records them, but most mutation families, undo/redo replay, and revision tracking remain absent.
+- applyEdit returns metadata with mapPos. History owns transactions and `insertBytes`, paired `insertTypedText`, and `backspace` record them, but most mutation families, undo/redo replay, and revision tracking remain absent.
 - Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
 - Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
 - Borrowed input slices must not be used after replacement frees original storage.
@@ -210,4 +216,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Current priority is incremental history recording. Latest suite passed on 29 November 2026 after History ownership and `insertBytes` recording work. Next: migrate the auto-pair branch of `insertTypedText` as one complete-pair transaction, retaining the current cursor-between-pair policy. Do not begin replay yet. This documentation update changes no source and does not commit or push anything.
+Current priority is incremental history recording. Latest suite passed on 9 December 2026 after paired insertion and backspace recording work. Next: migrate `deleteSelection` as one deletion transaction while retaining staged yank/register publication and selection-collapse policy. Do not begin replay yet. This documentation update changes no source and does not commit or push anything.
