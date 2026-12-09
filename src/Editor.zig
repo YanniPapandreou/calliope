@@ -2042,11 +2042,77 @@ fn deleteSelection(self: *Editor, yank_first: bool) !void {
         defer self.alloc.free(text);
         try temp_register.appendSlice(self.alloc, text);
     }
-    _ = try self.applyEdit(start, end, "");
+
+    // Stage History and exact half-open selection range before mutating.
+    const before = self.captureSnapshot();
+    try self.history.prepareCommit(self.alloc);
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        start,
+        end,
+        "",
+    );
+    errdefer record.deinit(self.alloc);
+
+    // Apply the edit.
+    const edit_result = try self.applyEdit(start, end, "");
     if (yank_first) {
         std.mem.swap(std.ArrayList(u8), &self.register, &temp_register);
     }
+
+    record.inserted_end = edit_result.inserted_end;
+    transaction.edit_records.appendAssumeCapacity(record);
+
     self.moveTo(start, false);
+
+    // Publish the completed transaction. This cannot allocate.
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "deleteSelection records a deletion undo transaction" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.mode = .select;
+    editor.sel = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    editor.goal_col = 1;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.deleteSelection(true);
+
+    try std.testing.expectEqualStrings("ho", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(
+        Selection{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } },
+        editor.sel,
+    );
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expectEqual(Mode.select, editor.mode);
+    try std.testing.expectEqualStrings("ell", editor.register.items);
+    try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .col = 4 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, record.inserted_end);
+    try std.testing.expectEqualStrings("ell", record.removed);
+    try std.testing.expectEqualStrings("", record.inserted);
 }
 
 test "deleteSelection preserves editor and register state at every allocation failure" {
@@ -2094,6 +2160,8 @@ test "deleteSelection preserves editor and register state at every allocation fa
             try std.testing.expectEqual(goal_col, editor.goal_col);
             try std.testing.expectEqualStrings(original_register_value, editor.register.items);
             try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
             if (err != error.OutOfMemory) return err;
         }
     }
