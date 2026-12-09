@@ -2172,6 +2172,35 @@ test "deleteSelection preserves editor and register state at every allocation fa
 fn changeSelection(self: *Editor) !void {
     try self.deleteSelection(true);
     self.enterInsert();
+
+    // Ammend the committed deletion snapshot to include `c`'s final insert-mode state.
+    std.debug.assert(self.history.undo_stack.items.len > 0);
+    const transaction = &self.history.undo_stack.items[
+        self.history.undo_stack.items.len - 1
+    ];
+    transaction.after = self.captureSnapshot();
+}
+
+test "changeSelection records insert-mode after snapshot" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.mode = .select;
+    editor.sel = .{ .anchor = .{ .col = 3 }, .head = .{ .col = 1 } };
+    editor.goal_col = 1;
+    editor.buffer.modified = false;
+
+    try editor.changeSelection();
+
+    const expected_sel: Selection = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } };
+    try std.testing.expectEqualStrings("ho", editor.buffer.line(0));
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expectEqualDeep(expected_sel, editor.sel);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqual(Mode.insert, transaction.after.mode);
+    try std.testing.expectEqualDeep(expected_sel, transaction.after.sel);
+    try std.testing.expectEqual(@as(usize, 1), transaction.after.goal_col);
 }
 
 // ---------------------------------------------------------------------------
