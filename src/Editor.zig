@@ -530,10 +530,74 @@ fn backspace(self: *Editor) !void {
     const prev = self.buffer.posBackward(head) orelse return;
     const end = AutoPair.backspaceEnd(&self.buffer, prev, head);
     const after_deleted = self.buffer.posForwardOrEnd(end);
+
+    // Stage History and exact half-open deletion before mutating.
+    const before = self.captureSnapshot();
+    try self.history.prepareCommit(self.alloc);
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        prev,
+        after_deleted,
+        "",
+    );
+    errdefer record.deinit(self.alloc);
+
+    // Apply the edit and selection policy.
     const edit_result = try self.applyEdit(prev, after_deleted, "");
+
+    record.inserted_end = edit_result.inserted_end;
+    transaction.edit_records.appendAssumeCapacity(record);
+
     self.sel.anchor = edit_result.mapPos(self.sel.anchor);
     self.sel.head = prev;
     self.goal_col = prev.col;
+
+    // Publish the completed transaction. This cannot allocate.
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "backspace records a pair deletion undo transaction" {
+    var editor = try initTestEditor("a()b");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.sel = .{ .anchor = .{ .col = 2 }, .head = .{ .col = 2 } };
+    editor.goal_col = 2;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.backspace();
+
+    try std.testing.expectEqualStrings("ab", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(
+        Selection{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } },
+        editor.sel,
+    );
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, record.inserted_end);
+    try std.testing.expectEqualStrings("()", record.removed);
+    try std.testing.expectEqualStrings("", record.inserted);
 }
 
 test "backspace preserves editor state at every allocation failure when deleting empty pair" {
@@ -577,6 +641,8 @@ test "backspace preserves editor state at every allocation failure when deleting
             try std.testing.expectEqualDeep(mode, editor.mode);
             try std.testing.expectEqual(goal_col, editor.goal_col);
             try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
             if (err != error.OutOfMemory) return err;
         }
     }
