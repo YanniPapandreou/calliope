@@ -12,7 +12,7 @@ When the user says a step is done, inspect the local source and run `zig build t
 
 - Workspace: `/Users/yanni/projects/calliope`.
 - Supported/installed Zig: 0.16.0. Local vaxis dependency: `../libvaxis`.
-- Latest `zig build test`: passed on 9 December 2026 after auto-pair and backspace History recording. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
+- Latest `zig build test`: passed on 9 December 2026 after selection-deletion and change-snapshot History recording. Full build last verified during the AutoPair/initial Motions extractions; latest test-only migrations were checked with zig build test.
 - Some test runs required sandbox approval for Zig's toolchain/global cache. If that recurs, request tool escalation rather than treating permissions as a code failure.
 - At latest inspection, only `test_input.txt` was untracked before these documentation edits. Current source changes appear in the checkout without a working-tree diff; do not assume they are uncommitted or that they have been pushed. Do not reset user changes.
 - Main design and progress: [calliope-refactoring-guide.md](calliope-refactoring-guide.md).
@@ -188,9 +188,14 @@ There is no undo/redo replay yet. `applyEdit` remains a text replacement boundar
 - `insertTypedText records an auto-pair as one undo transaction` verifies complete-pair bytes/range and the final collapsed cursor snapshot. The existing allocation-failure loop now checks both History stacks remain empty on failure.
 - `backspace` now stages History and an exact half-open deletion record before editing. The record is transferred to its transaction after the edit, then selection policy runs before the after snapshot/commit. `backspace records a pair deletion undo transaction` checks that `"()"` is one deletion record. Its existing allocation-failure loop now checks empty History on failure.
 
+## Completed on 9 December: selection deletion and change snapshots
+
+- `deleteSelection` now stages History and one exact half-open deletion record after staging optional yank/register bytes and before text mutation. It swaps the prepared register after a successful edit, applies the existing selection-collapse policy, then captures/commits the final snapshot. Direct coverage verifies the reversed `"ell"` deletion record, snapshots, register, and History stacks; its allocation-failure loop verifies empty History as well as previous state.
+- `changeSelection` still composes `deleteSelection(true)` and `enterInsert()`. Because the mode transition occurs after deletion commits, it amends the newest transaction's after snapshot afterward. `changeSelection records insert-mode after snapshot` verifies the final snapshot is insert mode with the collapsed selection.
+
 ## Immediate next task
 
-Migrate `deleteSelection` to one recorded deletion transaction while retaining staged optional-yank/register publication. Record the exact half-open deleted range and empty insertion, capture snapshots around the existing selection-collapse policy, and extend its allocation-failure coverage to preserve empty History. Do not implement undo/redo replay yet.
+Migrate `paste` to one recorded insertion transaction. Empty register remains a no-op with no history entry. Stage History/record ownership after building the complete payload and before `applyEdit`; preserve the existing normal/select selection policies, then capture their final after snapshot and commit. Start with `paste records an insertion undo transaction`; add select-mode coverage if its after snapshot differs. Do not implement undo/redo replay yet.
 
 ## Performance decision
 
@@ -202,7 +207,7 @@ Keep the atomic contract and tests while optimizing storage underneath it; futur
 
 - All user edit families now cross `applyEdit`; whole-project audit is complete for this snapshot. Repeat after future changes/history integration.
 - Buffer loading and startup Editor.open staging, EditResult mapping and history record/snapshot/transaction ownership are complete. Current priority is incremental history recording. Command dispatch/configurable bindings remain incomplete.
-- applyEdit returns metadata with mapPos. History owns transactions and `insertBytes`, paired `insertTypedText`, and `backspace` record them, but most mutation families, undo/redo replay, and revision tracking remain absent.
+- applyEdit returns metadata with mapPos. History owns transactions and `insertBytes`, paired `insertTypedText`, `backspace`, and `deleteSelection` record them, but most mutation families, undo/redo replay, and revision tracking remain absent.
 - Inclusive directional UI selections remain; edits use half-open ranges. Register replacement empty input is explicitly a complete no-op. Opening uses selection max/min rows. Replace mode preserves line breaks and ignores unsupported input.
 - Buffer replacement stages all fallible work before swapping. Future history/register/compound state must also publish atomically; Buffer atomicity alone is insufficient.
 - Borrowed input slices must not be used after replacement frees original storage.
@@ -216,4 +221,4 @@ Install/use Zig 0.16.0 and ensure the sibling `../libvaxis` dependency exists at
 
 ## Suggested opening after handover
 
-Current priority is incremental history recording. Latest suite passed on 9 December 2026 after paired insertion and backspace recording work. Next: migrate `deleteSelection` as one deletion transaction while retaining staged yank/register publication and selection-collapse policy. Do not begin replay yet. This documentation update changes no source and does not commit or push anything.
+Current priority is incremental history recording. Latest suite passed on 9 December 2026 after selection-deletion and change-snapshot recording work. Next: migrate `paste` as one insertion transaction while preserving normal/select after-snapshot policy. Do not begin replay yet. This documentation update changes no source and does not commit or push anything.

@@ -24,8 +24,8 @@ Implemented:
 - Direct pairing tests cover reversed-selection anchor/head/goal/mode/dirty behavior, one complete-pair transaction with the cursor-between-pair after snapshot, and an allocation-failure loop verifying original text/editor state and empty History on failure. Existing pair, quote, neighbor-policy, and integration tests pass.
 
 - `backspace` now calls `applyEdit(prev, after_deleted, "")`. `backspaceEnd` deliberately retains its inclusive contract; conversion happens before mutation. It stages a transaction and exact half-open deletion record before mutation, then commits after anchor/head/goal updates. A pair-deletion transaction test records `"()"` as removed bytes with an empty replacement. Its failure-offset test deletes the pair from `"a()b"`, preserving surrounding text so staging actually allocates; it checks editor state and empty History on failure and `"ab"` on success.
-- `deleteSelection` now converts the inclusive selection to a half-open range and uses `applyEdit`. Optional yank bytes are prepared with existing `copyRange` behavior in a temporary `ArrayList` before deletion. After success, the entire register list is swapped, then selection collapses. This preserves register/text/editor state on failure without fallible rollback. The failure-offset test uses a reversed selection in `"hello"` and a long original register value, exercising different register capacities.
-- `changeSelection` extracts `deleteSelection(true)` followed by `enterInsert`; both normal/select `c` bindings call it. Mode changes only after successful deletion. Extraction was reviewed and the suite passes; no dedicated change-command failure test has been added.
+- `deleteSelection` now converts the inclusive selection to a half-open range and uses `applyEdit`. Optional yank bytes are prepared with existing `copyRange` behavior in a temporary `ArrayList` before deletion. It stages one exact deletion record and History capacity before mutation, swaps the completed register after success, then collapses selection before capturing/committing the after snapshot. This preserves register/text/editor/History state on failure without fallible rollback. Direct and failure-offset tests use a reversed selection in `"hello"` and check the `"ell"` record plus empty History on OOM.
+- `changeSelection` extracts `deleteSelection(true)` followed by `enterInsert`; both normal/select `c` bindings call it. Its final insert-mode state amends the newest committed deletion transaction's after snapshot, so the transaction describes the complete `c` command. The direct snapshot regression test passes.
 
 - Counted paste now checks `register.len * count` with `std.math.mul`, reserves the complete payload, and performs one insertion through `applyEdit`. Normal/select policies and goal updates are preserved. Tests cover counted multiline paste allocation failures in both modes/directions and overflow preserving state.
 - `replaceSelectionWithRegister` performs one replacement, selects the replacement in the original direction, and enters normal mode after success. Empty register is intentionally now a complete no-op (changed from the original delete-then-paste behavior). Integration, empty-register, and allocation-failure tests are present.
@@ -66,11 +66,11 @@ Additional focused test migrations on 25 November:
 - `right motion reaches trailing empty line and stops at EOF` is now the direct `posRight reaches trailing empty line and stops at EOF` test in Motions.
 - `e selects successive word ends` was split: `selWordEnd short words select successive word ends` owns the direct traversal sequence in Motions, while `wordEndOnce updates goal column` remains in Editor for the `goal_col` wrapper policy.
 
-`zig build test` passes after these migrations. Next: inspect the remaining Editor tests before choosing another extraction; the obvious pure Motion tests have now moved. Module reduction remains the priority; do not resume history unless the user asks.
+`zig build test` passes after these migrations. Current priority is incremental history recording; do not implement undo/redo replay yet.
 
 Command parsing is now separated into `CommandParser.zig`. Its typed `Command` union represents `q`, `q!`, `w`/`wq` with an optional borrowed path, numeric line targets, and unknown input. `runCommand` parses `self.cmd.items` once and switches over that result. Unsupported forms such as `w!`, and commands with arguments other than `w`/`wq`, intentionally parse as unknown for now. `saveCommand` centralizes the shared path/save/status flow and returns whether saving occurred, so `wq` does not quit after a missing-filename status. Direct parser tests cover supported forms, a numeric target, and `w!`; no dedicated command-execution regression tests have been added yet.
 
-Next: migrate `deleteSelection` to one recorded deletion transaction while retaining staged optional-yank/register publication. Capture snapshots around its existing selection-collapse policy; record the exact half-open deleted range and empty insertion. Extend its allocation-failure coverage to preserve empty History. Do not implement undo/redo replay yet.
+Next: migrate `paste` to one recorded insertion transaction. Empty register remains a no-op with no history entry. After its existing normal/select selection policy, capture the after snapshot and commit. Start with `paste records an insertion undo transaction`; add select-mode coverage if its after snapshot differs. Do not implement undo/redo replay yet.
 
 Remaining: recording the other mutation families; undo/redo replay; command dispatch/configurable bindings; transaction/revision-based dirty tracking; broader failure tests. The audit establishes routing, not universal command error safety.
 
@@ -80,7 +80,7 @@ Current foundations:
 - `Pos` uses rows and **byte** columns. Newlines are implicit between stored lines; the last line-end is EOF, not a newline.
 - `insertText` returns the position after insertion and remains a storage/test helper. `copyRange` takes inclusive endpoints; legacy `deleteRange` was removed.
 - `posAfterInsertion` and `posAfterDeletion` already remap positions. Editing is spread across typing, backspace, paste, replacement, and line opening.
-- History ownership and recording for insertion, paired insertion, and backspace exist, but there is no undo/redo replay yet. The unused direct-byte `replaceText` method has been removed.
+- History ownership and recording for insertion, paired insertion, backspace, and selection deletion exist, but there is no undo/redo replay yet. The unused direct-byte `replaceText` method has been removed.
 
 ## Architecture and responsibilities
 
