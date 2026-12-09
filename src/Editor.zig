@@ -2173,7 +2173,7 @@ fn changeSelection(self: *Editor) !void {
     try self.deleteSelection(true);
     self.enterInsert();
 
-    // Ammend the committed deletion snapshot to include `c`'s final insert-mode state.
+    // Amend the committed deletion snapshot to include `c`'s final insert-mode state.
     std.debug.assert(self.history.undo_stack.items.len > 0);
     const transaction = &self.history.undo_stack.items[
         self.history.undo_stack.items.len - 1
