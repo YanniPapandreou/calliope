@@ -586,24 +586,84 @@ test "backspace preserves editor state at every allocation failure when deleting
 fn insertTypedText(self: *Editor, text: []const u8) !void {
     // Inspect the original neighbors before inserting the opening character.
     const closing = AutoPair.autoPairClosing(&self.buffer, self.sel.head, text);
-    if (closing == null) {
-        try self.insertBytes(text);
-        return;
-    }
 
     if (closing) |byte| {
         const to_insert = [2]u8{ text[0], byte };
         const start = self.sel.head;
+
+        // Stage History and exact edit data before mutating the document.
+        const before = self.captureSnapshot();
+        try self.history.prepareCommit(self.alloc);
+        var transaction: Transaction = .{
+            .before = before,
+            .after = before,
+        };
+        errdefer transaction.deinit(self.alloc);
+        try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+        var record = try EditRecord.init(
+            self.alloc,
+            &self.buffer,
+            start,
+            start,
+            &to_insert,
+        );
+        errdefer record.deinit(self.alloc);
+
+        // Derive the pair-specific cursor policy from the original selection.
         const collapsed = Pos.eql(self.sel.anchor, self.sel.head);
         const desired_cursor = Pos{ .row = start.row, .col = start.col + 1 };
+
+        // Apply the atomic text edit, then transfer its record without allocating.
         const edit_result = try self.applyEdit(start, start, &to_insert);
+        record.inserted_end = edit_result.inserted_end;
+        transaction.edit_records.appendAssumeCapacity(record);
+
+        // Apply command-specific cursor policy before capturing the final snapshot.
         self.sel.anchor = edit_result.mapPos(self.sel.anchor);
         self.sel.head = desired_cursor;
         if (collapsed) {
             self.sel.anchor = desired_cursor;
         }
         self.goal_col = desired_cursor.col;
+
+        // Publish the completed transaction. This cannot allocate.
+        transaction.after = self.captureSnapshot();
+        self.history.commitPrepared(self.alloc, transaction);
+    } else {
+        try self.insertBytes(text);
     }
+}
+
+test "insertTypedText records an auto-pair as one undo transaction" {
+    var editor = try initTestEditor(" abc");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.insertTypedText("(");
+
+    try std.testing.expectEqualStrings("() abc", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(
+        Selection{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } },
+        editor.sel,
+    );
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{}, record.start);
+    try std.testing.expectEqualDeep(Pos{}, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 2 }, record.inserted_end);
+    try std.testing.expectEqualStrings("", record.removed);
+    try std.testing.expectEqualStrings("()", record.inserted);
 }
 
 test "insertTypedText preserves a reversed selection when inserting an auto-pair" {
@@ -666,6 +726,8 @@ test "insertTypedText preserves editor state at every auto-pair allocation failu
             try std.testing.expectEqualDeep(mode, editor.mode);
             try std.testing.expectEqual(goal_col, editor.goal_col);
             try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
             if (err != error.OutOfMemory) return err;
         }
     }
