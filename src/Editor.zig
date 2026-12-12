@@ -1237,9 +1237,69 @@ fn replaceKey(self: *Editor, key: vaxis.Key) !void {
                 has_replaceable_bytes = true;
             }
         }
-        if (has_replaceable_bytes) _ = try self.applyEdit(start, end, text);
-        self.mode = .normal;
+
+        if (has_replaceable_bytes) {
+            // Stage History and exact half-open deletion before replacement.
+            const before = self.captureSnapshot();
+            try self.history.prepareCommit(self.alloc);
+
+            var transaction: Transaction = .{
+                .before = before,
+                .after = before,
+            };
+            errdefer transaction.deinit(self.alloc);
+
+            try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+            var record = try EditRecord.init(
+                self.alloc,
+                &self.buffer,
+                start,
+                end,
+                text,
+            );
+            errdefer record.deinit(self.alloc);
+            const edit_result = try self.applyEdit(start, end, text);
+            record.inserted_end = edit_result.inserted_end;
+            transaction.edit_records.appendAssumeCapacity(record);
+            self.mode = .normal;
+            // Publish the completed transaction. This cannot allocate.
+            transaction.after = self.captureSnapshot();
+            self.history.commitPrepared(self.alloc, transaction);
+        } else {
+            self.mode = .normal;
+        }
     }
+}
+
+test "replaceKey records a replacement undo transaction" {
+    var editor = try initTestEditor("abcd");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 2 } };
+    editor.mode = .replace;
+    editor.goal_col = 1;
+    try editor.register.appendSlice(editor.alloc, "saved");
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.replaceKey(.{ .codepoint = '!' });
+    try std.testing.expectEqualStrings("a!!d", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(Selection{ .anchor = .{ .col = 1 }, .head = .{ .col = 2 } }, editor.sel);
+    try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+    try std.testing.expectEqual(Mode.normal, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqualStrings("saved", editor.register.items);
+
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .col = 1 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 3 }, record.inserted_end);
 }
 
 test "replaceKey leaves newline-only and EOF-only selections clean" {
@@ -1263,6 +1323,8 @@ test "replaceKey leaves newline-only and EOF-only selections clean" {
         try std.testing.expectEqual(Mode.normal, editor.mode);
         try std.testing.expectEqualStrings("saved", editor.register.items);
         try std.testing.expect(!editor.buffer.modified);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
     }
 }
 
@@ -1287,6 +1349,8 @@ test "replaceKey ignores unsupported input without changing editor state" {
         try std.testing.expectEqual(Mode.replace, editor.mode);
         try std.testing.expectEqualStrings("saved", editor.register.items);
         try std.testing.expect(!editor.buffer.modified);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
     }
 }
 
@@ -1326,6 +1390,8 @@ test "replaceKey preserves editor state at every multiline replacement allocatio
             try std.testing.expectEqual(Mode.replace, editor.mode);
             try std.testing.expectEqualStrings("saved", editor.register.items);
             try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
         }
     }
 }
