@@ -2762,9 +2762,118 @@ fn openBelow(self: *Editor, count: usize) !void {
     @memset(newlines, '\n');
     const max_pos = self.sel.max();
     const start: Pos = .{ .row = max_pos.row, .col = self.buffer.lineLen(max_pos.row) };
+
+    // Stage History and exact half-open range before insertion.
+    const before = self.captureSnapshot();
+    try self.history.prepareCommit(self.alloc);
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        start,
+        start,
+        newlines,
+    );
+    errdefer record.deinit(self.alloc);
+
     const pos = (try self.applyEdit(start, start, newlines)).inserted_end;
     self.moveTo(pos, false);
     self.enterInsert();
+
+    record.inserted_end = pos;
+    transaction.edit_records.appendAssumeCapacity(record);
+
+    // Publish the completed transaction. This cannot allocate.
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "openBelow records one counted opening undo transaction" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 8 }, .head = .{ .row = 2, .col = 9 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.openBelow(1);
+
+    const expected_lines = [_][]const u8{
+        "Hello from Calliope!",
+        "This is the best editor ever!",
+        "Yes it really is!",
+        "",
+        "Agree?",
+    };
+    try std.testing.expectEqual(expected_lines.len, editor.buffer.lineCount());
+    for (expected_lines, 0..) |expected, row| {
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(row));
+    }
+    try std.testing.expectEqualDeep(Pos{ .row = 3 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+    try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .row = 3 }, record.inserted_end);
+}
+
+test "openBelow with count > 1 records one counted opening undo transaction" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 8 }, .head = .{ .row = 2, .col = 9 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.openBelow(2);
+
+    const expected_lines = [_][]const u8{
+        "Hello from Calliope!",
+        "This is the best editor ever!",
+        "Yes it really is!",
+        "",
+        "",
+        "Agree?",
+    };
+    try std.testing.expectEqual(expected_lines.len, editor.buffer.lineCount());
+    for (expected_lines, 0..) |expected, row| {
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(row));
+    }
+    try std.testing.expectEqualDeep(Pos{ .row = 4 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+    try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .row = 2, .col = 17 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .row = 4 }, record.inserted_end);
 }
 
 test "openBelow opens below the maximum row of a multiline selection" {
@@ -2829,9 +2938,118 @@ fn openAbove(self: *Editor, count: usize) !void {
     @memset(newlines, '\n');
     const min_pos = self.sel.min();
     const start: Pos = .{ .row = min_pos.row };
+
+    // Stage History and exact half-open range before insertion.
+    const before = self.captureSnapshot();
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        start,
+        start,
+        newlines,
+    );
+    errdefer record.deinit(self.alloc);
+
+    try self.history.prepareCommit(self.alloc);
     const pos = (try self.applyEdit(start, start, newlines)).inserted_end;
     self.moveTo(.{ .row = pos.row - count }, false);
     self.enterInsert();
+
+    record.inserted_end = pos;
+    transaction.edit_records.appendAssumeCapacity(record);
+
+    // Publish the completed transaction. This cannot allocate.
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "openAbove records one counted opening undo transaction" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 8 }, .head = .{ .row = 2, .col = 9 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.openAbove(1);
+
+    const expected_lines = [_][]const u8{
+        "Hello from Calliope!",
+        "",
+        "This is the best editor ever!",
+        "Yes it really is!",
+        "Agree?",
+    };
+    try std.testing.expectEqual(expected_lines.len, editor.buffer.lineCount());
+    for (expected_lines, 0..) |expected, row| {
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(row));
+    }
+    try std.testing.expectEqualDeep(Pos{ .row = 1 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+    try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .row = 1 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .row = 1 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .row = 2 }, record.inserted_end);
+}
+
+test "openAbove with count > 1 records one counted opening undo transaction" {
+    var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .row = 1, .col = 8 }, .head = .{ .row = 2, .col = 9 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.openAbove(2);
+
+    const expected_lines = [_][]const u8{
+        "Hello from Calliope!",
+        "",
+        "",
+        "This is the best editor ever!",
+        "Yes it really is!",
+        "Agree?",
+    };
+    try std.testing.expectEqual(expected_lines.len, editor.buffer.lineCount());
+    for (expected_lines, 0..) |expected, row| {
+        try std.testing.expectEqualStrings(expected, editor.buffer.line(row));
+    }
+    try std.testing.expectEqualDeep(Pos{ .row = 1 }, editor.sel.head);
+    try std.testing.expectEqualDeep(editor.sel.head, editor.sel.anchor);
+    try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+    try std.testing.expectEqual(Mode.insert, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+    try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .row = 1 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .row = 1 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .row = 3 }, record.inserted_end);
 }
 
 test "openAbove opens above the minimum row of a multiline selection" {
