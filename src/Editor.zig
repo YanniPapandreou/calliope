@@ -1905,14 +1905,7 @@ test "applyEdit can replace text but leaves editor selection, mode and goal_col 
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
 
-    if (text.len == 0) {
-        const edit_result = try self.applyEdit(start, start, text);
-        const end = edit_result.inserted_end;
-        self.sel.anchor = edit_result.mapPos(self.sel.anchor);
-        self.sel.head = end;
-        self.goal_col = end.col;
-        return;
-    }
+    if (text.len == 0) return;
 
     // Put the new transaction/recording path here for non-empty text.
     const before = self.captureSnapshot();
