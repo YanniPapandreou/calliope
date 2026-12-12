@@ -2243,6 +2243,27 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
     for (0..count) |_| {
         to_insert.appendSliceAssumeCapacity(self.register.items);
     }
+
+    // Stage History and exact half-open deletion before insertion.
+    const before = self.captureSnapshot();
+    try self.history.prepareCommit(self.alloc);
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        target,
+        target,
+        to_insert.items,
+    );
+    errdefer record.deinit(self.alloc);
+
     const edit_result = try self.applyEdit(target, target, to_insert.items);
     if (self.mode == .select) {
         self.sel.anchor = edit_result.mapPos(self.sel.anchor);
@@ -2254,6 +2275,131 @@ fn paste(self: *Editor, where: Where, count: usize) !void {
         unreachable;
     }
     self.goal_col = self.sel.head.col;
+
+    record.inserted_end = edit_result.inserted_end;
+    transaction.edit_records.appendAssumeCapacity(record);
+
+    // Publish the completed transaction. This cannot allocate.
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "paste records an insertion undo transaction" {
+    for ([_]Where{ .before, .after }) |where| {
+        var editor = try initTestEditor("hello");
+        defer editor.deinit();
+        try editor.register.appendSlice(std.testing.allocator, "XY");
+        editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 3 } };
+        editor.goal_col = 1;
+        editor.buffer.modified = false;
+        const before = editor.captureSnapshot();
+
+        try editor.paste(where, 1);
+        try std.testing.expectEqualStrings(if (where == .before) "hXYello" else "hellXYo", editor.buffer.line(0));
+        const expected_sel: Selection = if (where == .before) .{
+            .anchor = .{ .col = 1 },
+            .head = .{ .col = 2 },
+        } else .{
+            .anchor = .{ .col = 4 },
+            .head = .{ .col = 5 },
+        };
+        try std.testing.expectEqualDeep(expected_sel, editor.sel);
+        try std.testing.expectEqual(expected_sel.head.col, editor.goal_col);
+        try std.testing.expect(editor.buffer.modified);
+        try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+        const transaction = &editor.history.undo_stack.items[0];
+        try std.testing.expectEqualDeep(before, transaction.before);
+        try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+        try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+        const record = &transaction.edit_records.items[0];
+        try std.testing.expectEqualDeep(expected_sel.anchor, record.start);
+        try std.testing.expectEqualDeep(expected_sel.anchor, record.old_end);
+        try std.testing.expectEqualDeep(editor.buffer.posForwardOrEnd(expected_sel.head), record.inserted_end);
+        try std.testing.expectEqualStrings("", record.removed);
+        try std.testing.expectEqualStrings("XY", record.inserted);
+    }
+}
+
+test "paste with count > 1 records a single insertion undo transaction" {
+    for ([_]Where{ .before, .after }) |where| {
+        var editor = try initTestEditor("hello");
+        defer editor.deinit();
+        try editor.register.appendSlice(std.testing.allocator, "XY");
+        editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 3 } };
+        editor.goal_col = 1;
+        editor.buffer.modified = false;
+        const before = editor.captureSnapshot();
+
+        try editor.paste(where, 2);
+        try std.testing.expectEqualStrings(if (where == .before) "hXYXYello" else "hellXYXYo", editor.buffer.line(0));
+        const expected_sel: Selection = if (where == .before) .{
+            .anchor = .{ .col = 1 },
+            .head = .{ .col = 4 },
+        } else .{
+            .anchor = .{ .col = 4 },
+            .head = .{ .col = 7 },
+        };
+        try std.testing.expectEqualDeep(expected_sel, editor.sel);
+        try std.testing.expectEqual(expected_sel.head.col, editor.goal_col);
+        try std.testing.expect(editor.buffer.modified);
+        try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+        const transaction = &editor.history.undo_stack.items[0];
+        try std.testing.expectEqualDeep(before, transaction.before);
+        try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+        try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+        const record = &transaction.edit_records.items[0];
+        try std.testing.expectEqualDeep(expected_sel.anchor, record.start);
+        try std.testing.expectEqualDeep(expected_sel.anchor, record.old_end);
+        try std.testing.expectEqualDeep(editor.buffer.posForwardOrEnd(expected_sel.head), record.inserted_end);
+        try std.testing.expectEqualStrings("", record.removed);
+        try std.testing.expectEqualStrings("XYXY", record.inserted);
+    }
+}
+
+test "paste in select mode records its final selection snapshot" {
+    for ([_]Where{ .before, .after }) |where| {
+        var editor = try initTestEditor("hello");
+        defer editor.deinit();
+        try editor.register.appendSlice(std.testing.allocator, "XY");
+        editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 3 } };
+        editor.goal_col = 1;
+        editor.mode = .select;
+        editor.buffer.modified = false;
+        const before = editor.captureSnapshot();
+
+        try editor.paste(where, 1);
+        try std.testing.expectEqualStrings(if (where == .before) "hXYello" else "hellXYo", editor.buffer.line(0));
+        const expected_sel: Selection = if (where == .before) .{
+            .anchor = .{ .col = 3 },
+            .head = .{ .col = 5 },
+        } else .{
+            .anchor = .{ .col = 1 },
+            .head = .{ .col = 3 },
+        };
+        try std.testing.expectEqualDeep(expected_sel, editor.sel);
+        try std.testing.expectEqual(expected_sel.head.col, editor.goal_col);
+        try std.testing.expect(editor.buffer.modified);
+        try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+        const transaction = &editor.history.undo_stack.items[0];
+        try std.testing.expectEqualDeep(before, transaction.before);
+        try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+        try std.testing.expectEqual(@as(usize, 1), transaction.edit_records.items.len);
+
+        const record = &transaction.edit_records.items[0];
+        try std.testing.expectEqualDeep(Pos{ .col = if (where == .before) 1 else 4 }, record.start);
+        try std.testing.expectEqualDeep(Pos{ .col = if (where == .before) 1 else 4 }, record.old_end);
+        try std.testing.expectEqualDeep(Pos{ .col = if (where == .before) 3 else 6 }, record.inserted_end);
+        try std.testing.expectEqualStrings("", record.removed);
+        try std.testing.expectEqualStrings("XY", record.inserted);
+    }
 }
 
 test "counted paste preserves editor and register state at every allocation failure" {
@@ -2308,6 +2454,8 @@ test "counted paste preserves editor and register state at every allocation fail
                     try std.testing.expectEqual(mode, editor.mode);
                     try std.testing.expectEqualStrings("X\nY", editor.register.items);
                     try std.testing.expect(!editor.buffer.modified);
+                    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+                    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
                 }
             }
         }
