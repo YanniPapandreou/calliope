@@ -2489,12 +2489,73 @@ fn replaceSelectionWithRegister(self: *Editor) !void {
     const reversed = Pos.lessThan(self.sel.head, self.sel.anchor);
     const start = self.sel.min();
     const end = self.buffer.posForwardOrEnd(self.sel.max());
+
+    // Stage History and exact half-open deletion before replacement.
+    const before = self.captureSnapshot();
+    try self.history.prepareCommit(self.alloc);
+
+    var transaction: Transaction = .{
+        .before = before,
+        .after = before,
+    };
+    errdefer transaction.deinit(self.alloc);
+
+    try transaction.edit_records.ensureUnusedCapacity(self.alloc, 1);
+    var record = try EditRecord.init(
+        self.alloc,
+        &self.buffer,
+        start,
+        end,
+        self.register.items,
+    );
+    errdefer record.deinit(self.alloc);
+
     const pos = (try self.applyEdit(start, end, self.register.items)).inserted_end;
     self.sel.anchor = start;
     self.sel.head = self.buffer.posBackwardOrEnd(pos);
     self.mode = .normal;
     if (reversed) std.mem.swap(Pos, &self.sel.anchor, &self.sel.head);
     self.goal_col = self.sel.head.col;
+
+    record.inserted_end = pos;
+    transaction.edit_records.appendAssumeCapacity(record);
+
+    // Publish the completed transaction. This cannot allocate.
+    transaction.after = self.captureSnapshot();
+    self.history.commitPrepared(self.alloc, transaction);
+}
+
+test "replaceSelectionWithRegister records one replacement undo transaction" {
+    var editor = try initTestEditor("Hello from the best editor, VScode!");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 33 }, .head = .{ .col = 28 } };
+    editor.buffer.modified = false;
+    try editor.register.appendSlice(editor.alloc, "Calliope");
+    editor.goal_col = 28;
+    const before = editor.captureSnapshot();
+
+    try editor.replaceSelectionWithRegister();
+
+    try std.testing.expectEqual(1, editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("Hello from the best editor, Calliope!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(Pos{ .col = 35 }, editor.sel.anchor);
+    try std.testing.expectEqualDeep(Pos{ .col = 28 }, editor.sel.head);
+    try std.testing.expectEqual(28, editor.goal_col);
+    try std.testing.expectEqual(Mode.normal, editor.mode);
+    try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqualStrings("Calliope", editor.register.items);
+
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const transaction = &editor.history.undo_stack.items[0];
+    try std.testing.expectEqualDeep(before, transaction.before);
+    try std.testing.expectEqualDeep(editor.captureSnapshot(), transaction.after);
+
+    const record = &transaction.edit_records.items[0];
+    try std.testing.expectEqualDeep(Pos{ .col = 28 }, record.start);
+    try std.testing.expectEqualDeep(Pos{ .col = 34 }, record.old_end);
+    try std.testing.expectEqualDeep(Pos{ .col = 36 }, record.inserted_end);
 }
 
 test "replaceSelectionWithRegister is a no-op when register is empty" {
@@ -2550,6 +2611,8 @@ test "replaceSelectionWithRegister preserves editor state at every allocation fa
             try std.testing.expectEqual(goal_col, editor.goal_col);
             try std.testing.expect(!editor.buffer.modified);
             try std.testing.expectEqualStrings("Calliope", editor.register.items);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
             if (err != error.OutOfMemory) return err;
         }
     }
