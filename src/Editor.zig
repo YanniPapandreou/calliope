@@ -2626,6 +2626,8 @@ test "replaceSelectionWithRegister is a no-op when register is empty" {
     try expectSelectedText(&editor, "hello");
     try std.testing.expectEqualStrings("hello there", editor.buffer.line(0));
     try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
 }
 
 test "replaceSelectionWithRegister preserves editor state at every allocation failure" {
