@@ -332,7 +332,7 @@ test "History.prepareRedo preserves stacks when reserving undo capacity fails" {
     try std.testing.expectEqualDeep(transaction2, history.redo_stack.items[1]);
 }
 
-test "History prepared transfers do not allocate" {
+test "History prepared undo-to-redo transfers do not allocate" {
     var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const alloc = failing_alloc_state.allocator();
     var history: History = .{};
@@ -352,9 +352,40 @@ test "History prepared transfers do not allocate" {
 
     history.moveUndoToRedoPrepared();
 
+    try std.testing.expectEqual(alloc_index, failing_alloc_state.alloc_index);
+
     try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
     try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
 
     try std.testing.expectEqualDeep(transaction1, history.undo_stack.items[0]);
     try std.testing.expectEqualDeep(transaction2, history.redo_stack.items[0]);
+}
+
+test "History prepared redo-to-undo transfers do not allocate" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.redo_stack.ensureTotalCapacity(alloc, 2);
+    const transaction1 = try initTestTransaction(alloc);
+    var transaction2 = try initTestTransaction(alloc);
+    transaction2.after.mode = .insert;
+    history.redo_stack.appendAssumeCapacity(transaction1);
+    history.redo_stack.appendAssumeCapacity(transaction2);
+
+    try history.prepareRedo(alloc);
+
+    const alloc_index = failing_alloc_state.alloc_index;
+    failing_alloc_state.fail_index = alloc_index;
+
+    history.moveRedoToUndoPrepared();
+
+    try std.testing.expectEqual(alloc_index, failing_alloc_state.alloc_index);
+
+    try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+
+    try std.testing.expectEqualDeep(transaction1, history.redo_stack.items[0]);
+    try std.testing.expectEqualDeep(transaction2, history.undo_stack.items[0]);
 }
