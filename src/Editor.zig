@@ -2935,6 +2935,58 @@ test "openBelow with count > 1 records one counted opening undo transaction" {
     try std.testing.expectEqualDeep(Pos{ .row = 4 }, record.inserted_end);
 }
 
+test "openBelow preserves editor state at every allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "one\ntwo");
+        const selection: Selection = .{
+            .anchor = .{ .row = 1, .col = 1 },
+            .head = .{ .row = 1, .col = 1 },
+        };
+        editor.sel = selection;
+        editor.mode = .select;
+        editor.goal_col = 1;
+        editor.buffer.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.openBelow(2)) |_| {
+            try std.testing.expectEqual(@as(usize, 4), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("one", editor.buffer.line(0));
+            try std.testing.expectEqualStrings("two", editor.buffer.line(1));
+            try std.testing.expectEqualStrings("", editor.buffer.line(2));
+            try std.testing.expectEqualStrings("", editor.buffer.line(3));
+            try std.testing.expectEqualDeep(Pos{ .row = 3 }, editor.sel.anchor);
+            try std.testing.expectEqualDeep(editor.sel.anchor, editor.sel.head);
+            try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expect(editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("one", editor.buffer.line(0));
+            try std.testing.expectEqualStrings("two", editor.buffer.line(1));
+            try std.testing.expectEqualDeep(selection, editor.sel);
+            try std.testing.expectEqual(Mode.select, editor.mode);
+            try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+            try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+        }
+    }
+}
+
 test "openBelow opens below the maximum row of a multiline selection" {
     for ([_]bool{ false, true }) |reverse| {
         var editor = try initTestEditor("Hello from Calliope!\nThis is the best editor ever!\nYes it really is!\nAgree?");
@@ -3109,6 +3161,58 @@ test "openAbove with count > 1 records one counted opening undo transaction" {
     try std.testing.expectEqualDeep(Pos{ .row = 1 }, record.start);
     try std.testing.expectEqualDeep(Pos{ .row = 1 }, record.old_end);
     try std.testing.expectEqualDeep(Pos{ .row = 3 }, record.inserted_end);
+}
+
+test "openAbove preserves editor state at every allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "one\ntwo");
+        const selection: Selection = .{
+            .anchor = .{ .row = 1, .col = 1 },
+            .head = .{ .row = 1, .col = 1 },
+        };
+        editor.sel = selection;
+        editor.mode = .select;
+        editor.goal_col = 1;
+        editor.buffer.modified = false;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.openAbove(2)) |_| {
+            try std.testing.expectEqual(@as(usize, 4), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("one", editor.buffer.line(0));
+            try std.testing.expectEqualStrings("", editor.buffer.line(1));
+            try std.testing.expectEqualStrings("", editor.buffer.line(2));
+            try std.testing.expectEqualStrings("two", editor.buffer.line(3));
+            try std.testing.expectEqualDeep(Pos{ .row = 1 }, editor.sel.anchor);
+            try std.testing.expectEqualDeep(editor.sel.anchor, editor.sel.head);
+            try std.testing.expectEqual(@as(usize, 0), editor.goal_col);
+            try std.testing.expectEqual(Mode.insert, editor.mode);
+            try std.testing.expect(editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqual(@as(usize, 2), editor.buffer.lineCount());
+            try std.testing.expectEqualStrings("one", editor.buffer.line(0));
+            try std.testing.expectEqualStrings("two", editor.buffer.line(1));
+            try std.testing.expectEqualDeep(selection, editor.sel);
+            try std.testing.expectEqual(Mode.select, editor.mode);
+            try std.testing.expectEqual(@as(usize, 1), editor.goal_col);
+            try std.testing.expect(!editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+        }
+    }
 }
 
 test "openAbove opens above the minimum row of a multiline selection" {
