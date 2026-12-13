@@ -170,6 +170,90 @@ test "validateRange works for multiline text" {
 }
 
 // ---------------------------------------------------------------------------
+// Cloning and staged publication
+// ---------------------------------------------------------------------------
+
+/// Deep-copy text storage and modified state, without copying the file path.
+pub fn cloneText(self: *const Buffer) !Buffer {
+    var cloned = try Buffer.init(self.alloc);
+    errdefer cloned.deinit();
+
+    // Discard Buffer.init's single empty line; retain its outer-list capacity.
+    cloned.lines.clearRetainingCapacity();
+    try cloned.lines.ensureUnusedCapacity(self.alloc, self.lines.items.len);
+
+    for (self.lines.items) |source_line| {
+        var copied_line: Line = .empty;
+        errdefer copied_line.deinit(self.alloc);
+
+        try copied_line.appendSlice(self.alloc, source_line.items);
+        cloned.lines.appendAssumeCapacity(copied_line);
+    }
+
+    cloned.modified = self.modified;
+    return cloned;
+}
+
+/// Exchange text storage and modified state while preserving both file paths.
+pub fn swapText(self: *Buffer, other: *Buffer) void {
+    std.mem.swap(std.ArrayList(Line), &self.lines, &other.lines);
+    std.mem.swap(bool, &self.modified, &other.modified);
+}
+
+test "cloneText duplicates text without copying path" {
+    var original = try Buffer.init(std.testing.allocator);
+    defer original.deinit();
+
+    _ = try original.insertText(.{}, "one\ntwo");
+    try original.setPath("original.txt");
+    original.modified = false;
+
+    var cloned = try original.cloneText();
+    defer cloned.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), cloned.lineCount());
+    try std.testing.expectEqualStrings("one", cloned.line(0));
+    try std.testing.expectEqualStrings("two", cloned.line(1));
+    try std.testing.expect(cloned.path == null);
+    try std.testing.expect(!cloned.modified);
+
+    // This verifies the clone owns distinct per-line storage.
+    try std.testing.expect(
+        original.lines.items[0].items.ptr != cloned.lines.items[0].items.ptr,
+    );
+    try std.testing.expect(
+        original.lines.items[1].items.ptr != cloned.lines.items[1].items.ptr,
+    );
+}
+
+test "swapText exchanges text and modified state but preserves paths" {
+    var live = try Buffer.init(std.testing.allocator);
+    defer live.deinit();
+    _ = try live.insertText(.{}, "live text");
+    try live.setPath("live.txt");
+    live.modified = false;
+
+    var staged = try Buffer.init(std.testing.allocator);
+    defer staged.deinit();
+    _ = try staged.insertText(.{}, "staged\ntext");
+    try staged.setPath("staged.txt");
+    staged.modified = true;
+
+    live.swapText(&staged);
+
+    try std.testing.expectEqual(@as(usize, 2), live.lineCount());
+    try std.testing.expectEqualStrings("staged", live.line(0));
+    try std.testing.expectEqualStrings("text", live.line(1));
+    try std.testing.expectEqualStrings("live.txt", live.path.?);
+    try std.testing.expect(live.modified);
+
+    try std.testing.expectEqual(@as(usize, 1), staged.lineCount());
+    try std.testing.expectEqualStrings("live text", staged.line(0));
+    try std.testing.expectEqualStrings("staged.txt", staged.path.?);
+    try std.testing.expect(!staged.modified);
+}
+
+// ---------------------------------------------------------------------------
 // Character/byte/grapheme access
 // ---------------------------------------------------------------------------
 
