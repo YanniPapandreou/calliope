@@ -193,3 +193,168 @@ test "History.commit preserves stacks and caller ownership when reserving undo c
     try std.testing.expectEqual(@as(usize, 0), history.undo_stack.items.len);
     try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
 }
+
+pub fn prepareUndo(self: *History, alloc: std.mem.Allocator) !void {
+    if (self.undo_stack.items.len == 0) return;
+    try self.redo_stack.ensureUnusedCapacity(alloc, 1);
+}
+
+pub fn prepareRedo(self: *History, alloc: std.mem.Allocator) !void {
+    if (self.redo_stack.items.len == 0) return;
+    try self.undo_stack.ensureUnusedCapacity(alloc, 1);
+}
+
+pub fn newestUndo(self: *const History) ?*const Transaction {
+    if (self.undo_stack.items.len == 0) {
+        return null;
+    }
+    return &self.undo_stack.items[self.undo_stack.items.len - 1];
+}
+
+pub fn newestRedo(self: *const History) ?*const Transaction {
+    if (self.redo_stack.items.len == 0) {
+        return null;
+    }
+    return &self.redo_stack.items[self.redo_stack.items.len - 1];
+}
+
+pub fn moveUndoToRedoPrepared(self: *History) void {
+    std.debug.assert(self.undo_stack.items.len > 0);
+    const transaction = self.undo_stack.pop().?;
+    self.redo_stack.appendAssumeCapacity(transaction);
+}
+
+pub fn moveRedoToUndoPrepared(self: *History) void {
+    std.debug.assert(self.redo_stack.items.len > 0);
+    const transaction = self.redo_stack.pop().?;
+    self.undo_stack.appendAssumeCapacity(transaction);
+}
+
+test "History moves newest undo transaction to redo after preparation" {
+    const alloc = std.testing.allocator;
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.undo_stack.ensureTotalCapacity(alloc, 2);
+    const transaction1 = try initTestTransaction(alloc);
+    var transaction2 = try initTestTransaction(alloc);
+    transaction2.after.mode = .insert;
+    history.undo_stack.appendAssumeCapacity(transaction1);
+    history.undo_stack.appendAssumeCapacity(transaction2);
+
+    try history.prepareUndo(alloc);
+    history.moveUndoToRedoPrepared();
+
+    try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
+
+    try std.testing.expectEqualDeep(transaction1, history.undo_stack.items[0]);
+    try std.testing.expectEqualDeep(transaction2, history.redo_stack.items[0]);
+}
+
+test "History moves newest redo transaction to undo after preparation" {
+    const alloc = std.testing.allocator;
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.redo_stack.ensureTotalCapacity(alloc, 2);
+    const transaction1 = try initTestTransaction(alloc);
+    var transaction2 = try initTestTransaction(alloc);
+    transaction2.after.mode = .insert;
+    history.redo_stack.appendAssumeCapacity(transaction1);
+    history.redo_stack.appendAssumeCapacity(transaction2);
+
+    try history.prepareRedo(alloc);
+    history.moveRedoToUndoPrepared();
+
+    try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+
+    try std.testing.expectEqualDeep(transaction1, history.redo_stack.items[0]);
+    try std.testing.expectEqualDeep(transaction2, history.undo_stack.items[0]);
+}
+
+test "History.prepareUndo preserves stacks when reserving redo capacity fails" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.undo_stack.ensureTotalCapacity(alloc, 2);
+    const transaction1 = try initTestTransaction(alloc);
+    var transaction2 = try initTestTransaction(alloc);
+    transaction2.after.mode = .insert;
+    history.undo_stack.appendAssumeCapacity(transaction1);
+    history.undo_stack.appendAssumeCapacity(transaction2);
+
+    const alloc_index = failing_alloc_state.alloc_index;
+    failing_alloc_state.fail_index = alloc_index;
+
+    const result = history.prepareUndo(alloc);
+    if (result) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), history.redo_stack.items.len);
+    try std.testing.expectEqualDeep(transaction1, history.undo_stack.items[0]);
+    try std.testing.expectEqualDeep(transaction2, history.undo_stack.items[1]);
+}
+
+test "History.prepareRedo preserves stacks when reserving undo capacity fails" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.redo_stack.ensureTotalCapacity(alloc, 2);
+    const transaction1 = try initTestTransaction(alloc);
+    var transaction2 = try initTestTransaction(alloc);
+    transaction2.after.mode = .insert;
+    history.redo_stack.appendAssumeCapacity(transaction1);
+    history.redo_stack.appendAssumeCapacity(transaction2);
+
+    const alloc_index = failing_alloc_state.alloc_index;
+    failing_alloc_state.fail_index = alloc_index;
+
+    const result = history.prepareRedo(alloc);
+    if (result) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), history.redo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), history.undo_stack.items.len);
+    try std.testing.expectEqualDeep(transaction1, history.redo_stack.items[0]);
+    try std.testing.expectEqualDeep(transaction2, history.redo_stack.items[1]);
+}
+
+test "History prepared transfers do not allocate" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var history: History = .{};
+    defer history.deinit(alloc);
+
+    try history.undo_stack.ensureTotalCapacity(alloc, 2);
+    const transaction1 = try initTestTransaction(alloc);
+    var transaction2 = try initTestTransaction(alloc);
+    transaction2.after.mode = .insert;
+    history.undo_stack.appendAssumeCapacity(transaction1);
+    history.undo_stack.appendAssumeCapacity(transaction2);
+
+    try history.prepareUndo(alloc);
+
+    const alloc_index = failing_alloc_state.alloc_index;
+    failing_alloc_state.fail_index = alloc_index;
+
+    history.moveUndoToRedoPrepared();
+
+    try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), history.redo_stack.items.len);
+
+    try std.testing.expectEqualDeep(transaction1, history.undo_stack.items[0]);
+    try std.testing.expectEqualDeep(transaction2, history.redo_stack.items[0]);
+}
