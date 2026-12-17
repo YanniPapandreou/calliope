@@ -4,7 +4,7 @@
     .fingerprint = 0x2231b2b8926151fa,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .vaxis = .{ .path = "../libvaxis" },
+        .vaxis = .{ .path = "../libvaxis/zig_v0.16.0" },
     },
     .paths = .{
         "build.zig",
