@@ -61,7 +61,7 @@ cmd: std.ArrayList(u8) = .empty,
 register: std.ArrayList(u8) = .empty,
 /// Pending decimal count digits for normal- and select-mode actions.
 count: std.ArrayList(u8) = .empty,
-/// Owns undo and redo transactions; recording and replay are not wired yet.
+/// Owns undo and redo transactions.
 history: History = .{},
 
 // ---------------------------------------------------------------------------
@@ -217,6 +217,12 @@ fn normalKey(self: *Editor, key: vaxis.Key) !void {
         self.halfPage(1, false);
     } else if (key.matches('u', .{ .ctrl = true })) {
         self.halfPage(-1, false);
+    }
+    // History
+    else if (key.matches('u', .{})) {
+        try self.undo();
+    } else if (key.matches('U', .{})) {
+        try self.redo();
     }
     // Word motions: these *extend* from where the cursor was, forming a
     // selection over the text they moved across.
@@ -1899,6 +1905,133 @@ test "applyEdit can replace text but leaves editor selection, mode and goal_col 
     try std.testing.expectEqualDeep(sel, editor.sel);
     try std.testing.expectEqual(mode, editor.mode);
     try std.testing.expectEqual(goal_col, editor.goal_col);
+}
+
+fn stageUndo(self: *const Editor, transaction: *const Transaction) !Buffer {
+    var staged = try self.buffer.cloneText();
+    errdefer staged.deinit();
+
+    var index = transaction.edit_records.items.len;
+    while (index > 0) {
+        index -= 1;
+        const record = transaction.edit_records.items[index];
+
+        _ = try staged.replaceRange(
+            record.start,
+            record.inserted_end,
+            record.removed,
+        );
+    }
+
+    return staged;
+}
+
+fn stageRedo(self: *const Editor, transaction: *const Transaction) !Buffer {
+    var staged = try self.buffer.cloneText();
+    errdefer staged.deinit();
+
+    for (transaction.edit_records.items) |record| {
+        _ = try staged.replaceRange(
+            record.start,
+            record.old_end,
+            record.inserted,
+        );
+    }
+
+    return staged;
+}
+
+fn undo(self: *Editor) !void {
+    const transaction = self.history.newestUndo() orelse return;
+    try self.history.prepareUndo(self.alloc);
+
+    var staged = try self.stageUndo(transaction);
+    defer staged.deinit();
+
+    const before = transaction.before;
+
+    self.buffer.swapText(&staged);
+    self.restoreSnapshot(before);
+    self.history.moveUndoToRedoPrepared();
+}
+
+fn redo(self: *Editor) !void {
+    const transaction = self.history.newestRedo() orelse return;
+    try self.history.prepareRedo(self.alloc);
+
+    var staged = try self.stageRedo(transaction);
+    defer staged.deinit();
+
+    const after = transaction.after;
+
+    self.buffer.swapText(&staged);
+    self.restoreSnapshot(after);
+    self.history.moveRedoToUndoPrepared();
+}
+
+test "undo reverses a recorded insertion" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.insertBytes("!");
+    try std.testing.expectEqualStrings("!hello", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+}
+
+test "u undoes the newest edit" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("!");
+    try editor.handleKey(.{ .codepoint = 'u' });
+
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqual(Mode.normal, editor.mode);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+}
+
+test "redo reapplies a recorded insertion" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("!");
+    const after = editor.captureSnapshot();
+    try editor.undo();
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("!hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "U reapplies the newest undone edit" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("!");
+    try editor.handleKey(.{ .codepoint = 'u' });
+    try editor.handleKey(.{ .codepoint = 'U' });
+
+    try std.testing.expectEqualStrings("!hello", editor.buffer.line(0));
+    try std.testing.expectEqual(Mode.normal, editor.mode);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
 }
 
 /// Insert text at the head and shift selection endpoints to preserve selected text.
