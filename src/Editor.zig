@@ -2423,6 +2423,88 @@ test "redo preserves document snapshot and history on every staging allocation f
     }
 }
 
+test "new edit after undo clears redo history" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("A");
+    try editor.undo();
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.insertBytes("B");
+
+    try std.testing.expectEqualStrings("Bhello", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "no-op commands preserve redo history" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.buffer.modified = false;
+
+    try editor.insertBytes("!");
+    try editor.undo();
+    const snapshot = editor.captureSnapshot();
+
+    try editor.insertBytes("");
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(snapshot, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.paste(.after, 1);
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(snapshot, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+}
+
+test "empty insert and empty register paste create no undo transaction" {
+    var editor = try initTestEditor("hello");
+    defer editor.deinit();
+    editor.buffer.modified = false;
+    const snapshot = editor.captureSnapshot();
+
+    try editor.insertBytes("");
+    try editor.paste(.after, 1);
+
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(snapshot, editor.captureSnapshot());
+    try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "failed edit preserves redo history" {
+    var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing_alloc_state.allocator();
+    var editor: Editor = .{
+        .alloc = alloc,
+        .io = undefined,
+        .buffer = try .init(alloc),
+    };
+    defer editor.deinit();
+    _ = try editor.buffer.insertText(.{}, "hello");
+    editor.buffer.modified = false;
+    try editor.insertBytes("!");
+    try editor.undo();
+    const snapshot = editor.captureSnapshot();
+    const modified = editor.buffer.modified;
+
+    failing_alloc_state.fail_index = failing_alloc_state.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, editor.insertBytes("?"));
+
+    try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(snapshot, editor.captureSnapshot());
+    try std.testing.expectEqual(modified, editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+}
+
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
