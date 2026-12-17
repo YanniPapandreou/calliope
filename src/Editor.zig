@@ -2034,6 +2034,322 @@ test "U reapplies the newest undone edit" {
     try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
 }
 
+test "undo and redo auto-pair insertion" {
+    var editor = try initTestEditor("");
+    defer editor.deinit();
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.insertTypedText("(");
+    try std.testing.expectEqualStrings("()", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("()", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo pair backspace deletion" {
+    var editor = try initTestEditor("()");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } };
+    editor.mode = .insert;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.backspace();
+    try std.testing.expectEqualStrings("", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("()", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo selection deletion preserves snapshots" {
+    var editor = try initTestEditor("Hello world!");
+    defer editor.deinit();
+    editor.mode = .select;
+    editor.sel = .{ .anchor = .{ .col = 10 }, .head = .{ .col = 6 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.deleteSelection(false);
+    try std.testing.expectEqualStrings("Hello !", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("Hello world!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("Hello !", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo normal-mode paste" {
+    var editor = try initTestEditor("Hello !");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 5 }, .head = .{ .col = 5 } };
+    editor.buffer.modified = false;
+    editor.mode = .normal;
+    try editor.register.appendSlice(std.testing.allocator, "world");
+    const before = editor.captureSnapshot();
+
+    try editor.paste(.after, 1);
+    try std.testing.expectEqualStrings("Hello world!", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("Hello !", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("Hello world!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo select-mode paste" {
+    var editor = try initTestEditor("Hello !");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 5 }, .head = .{ .col = 0 } };
+    editor.buffer.modified = false;
+    editor.mode = .select;
+    try editor.register.appendSlice(std.testing.allocator, "world");
+    const before = editor.captureSnapshot();
+
+    try editor.paste(.after, 1);
+    try std.testing.expectEqualStrings("Hello world!", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("Hello !", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("Hello world!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo counted line opening" {
+    var editor = try initTestEditor("Hello there!");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.openBelow(3);
+    try std.testing.expectEqual(@as(usize, 4), editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("Hello there!", editor.buffer.line(0));
+    for (1..4) |i| {
+        try std.testing.expectEqualStrings("", editor.buffer.line(i));
+    }
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("Hello there!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqual(@as(usize, 4), editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("Hello there!", editor.buffer.line(0));
+    for (1..4) |i| {
+        try std.testing.expectEqualStrings("", editor.buffer.line(i));
+    }
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo counted line opening above" {
+    var editor = try initTestEditor("Hello there!");
+    defer editor.deinit();
+    editor.mode = .select;
+    editor.sel = .{ .anchor = .{ .col = 1 }, .head = .{ .col = 1 } };
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.openAbove(3);
+    try std.testing.expectEqual(@as(usize, 4), editor.buffer.lineCount());
+    for (0..3) |i| {
+        try std.testing.expectEqualStrings("", editor.buffer.line(i));
+    }
+    try std.testing.expectEqualStrings("Hello there!", editor.buffer.line(3));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqual(@as(usize, 1), editor.buffer.lineCount());
+    try std.testing.expectEqualStrings("Hello there!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqual(@as(usize, 4), editor.buffer.lineCount());
+    for (0..3) |i| {
+        try std.testing.expectEqualStrings("", editor.buffer.line(i));
+    }
+    try std.testing.expectEqualStrings("Hello there!", editor.buffer.line(3));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo replace-key replacement" {
+    var editor = try initTestEditor("Hello world...");
+    defer editor.deinit();
+    editor.sel = .{ .anchor = .{ .col = 11 }, .head = .{ .col = 13 } };
+    editor.mode = .replace;
+    editor.buffer.modified = false;
+    const before = editor.captureSnapshot();
+
+    try editor.replaceKey(.{ .codepoint = '!' });
+    try std.testing.expectEqualStrings("Hello world!!!", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+    try std.testing.expect(editor.buffer.modified);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("Hello world...", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(!editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("Hello world!!!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    // TODO: uncomment this after part 9 is done
+    // try std.testing.expect(editor.buffer.modified);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
+test "undo and redo register replacement" {
+    var editor = try initTestEditor("Hello from the best editor, VScode!");
+    defer editor.deinit();
+    editor.mode = .select;
+    editor.sel = .{ .anchor = .{ .col = 33 }, .head = .{ .col = 28 } };
+    editor.goal_col = 28;
+    editor.buffer.modified = false;
+    try editor.register.appendSlice(editor.alloc, "Calliope");
+    const before = editor.captureSnapshot();
+
+    try editor.replaceSelectionWithRegister();
+    try std.testing.expectEqualStrings("Hello from the best editor, Calliope!", editor.buffer.line(0));
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+
+    const after = editor.captureSnapshot();
+    try editor.undo();
+
+    try std.testing.expectEqualStrings("Hello from the best editor, VScode!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+
+    try editor.redo();
+
+    try std.testing.expectEqualStrings("Hello from the best editor, Calliope!", editor.buffer.line(0));
+    try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+    try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+}
+
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
