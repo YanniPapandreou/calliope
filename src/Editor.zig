@@ -2350,6 +2350,79 @@ test "undo and redo register replacement" {
     try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
 }
 
+test "undo preserves document snapshot and history on every staging allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+            .mode = .insert,
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "hello");
+        editor.buffer.modified = false;
+        try editor.insertBytes("!");
+        const after = editor.captureSnapshot();
+        const modified = editor.buffer.modified;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.undo()) |_| {
+            try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqualStrings("!hello", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(after, editor.captureSnapshot());
+            try std.testing.expectEqual(modified, editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+        }
+    }
+}
+
+test "redo preserves document snapshot and history on every staging allocation failure" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing_alloc_state = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing_alloc_state.allocator();
+        var editor: Editor = .{
+            .alloc = alloc,
+            .io = undefined,
+            .buffer = try .init(alloc),
+            .mode = .insert,
+        };
+        defer editor.deinit();
+        _ = try editor.buffer.insertText(.{}, "hello");
+        editor.buffer.modified = false;
+        try editor.insertBytes("!");
+        try editor.undo();
+        const before = editor.captureSnapshot();
+        const modified = editor.buffer.modified;
+
+        failing_alloc_state.fail_index = failing_alloc_state.alloc_index + offset;
+
+        if (editor.redo()) |_| {
+            try std.testing.expectEqualStrings("!hello", editor.buffer.line(0));
+            try std.testing.expectEqual(@as(usize, 1), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.redo_stack.items.len);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            try std.testing.expectEqualStrings("hello", editor.buffer.line(0));
+            try std.testing.expectEqualDeep(before, editor.captureSnapshot());
+            try std.testing.expectEqual(modified, editor.buffer.modified);
+            try std.testing.expectEqual(@as(usize, 0), editor.history.undo_stack.items.len);
+            try std.testing.expectEqual(@as(usize, 1), editor.history.redo_stack.items.len);
+        }
+    }
+}
+
 /// Insert text at the head and shift selection endpoints to preserve selected text.
 fn insertBytes(self: *Editor, text: []const u8) !void {
     const start = self.sel.head;
